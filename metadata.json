@@ -1,0 +1,6 @@
+{
+  "name": "PocketGit",
+  "description": "Native Android Git client with visual commit graph, syntax-highlighted diffs and editor, two-way SAF folder sync with conflict preview, and GitHub/GitLab repository browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

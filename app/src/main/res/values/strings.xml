@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">PocketGit</string>
+    <string name="notif_channel_sync_name">Repository Sync</string>
+    <string name="notif_channel_sync_desc">Shows live progress for Git clone, pull, push, and folder sync operations.</string>
+    <string name="notif_channel_updates_name">Remote Updates</string>
+    <string name="notif_channel_updates_desc">Alerts when background fetch detects new remote commits.</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_close">Close</string>
+    <string name="action_save">Save</string>
+    <string name="action_delete">Delete</string>
+    <string name="nav_repos">Repos</string>
+    <string name="nav_browse">Browse</string>
+    <string name="nav_settings">Settings</string>
+    <string name="empty_repos_title">Your code, right in your pocket</string>
+    <string name="empty_repos_subtitle">Clone once over HTTPS, pull only changed deltas, inspect commit graphs, and mirror safely to any folder on your phone.</string>
+    <string name="empty_repos_browse_cta">Browse GitHub / GitLab</string>
+    <string name="empty_repos_clone_cta">Clone HTTPS URL</string>
+    <string name="error_auth_failed">Authentication failed — update your Personal Access Token.</string>
+    <string name="error_non_ff">Remote history diverged. Fetch first or review local commits before pushing.</string>
+    <string name="error_saf_lost">Folder access was revoked. Re-link your mirror folder without losing local commits.</string>
+</resources>

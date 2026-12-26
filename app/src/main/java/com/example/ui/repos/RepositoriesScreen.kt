@@ -1,0 +1,818 @@
+package com.example.ui.repos
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.core.common.TimeFormatter
+import com.example.core.database.RepositoryEntity
+import com.example.domain.model.RepoJobState
+import com.example.ui.components.BranchPill
+import com.example.ui.components.CircularWavyBadge
+import com.example.ui.components.ShaBadge
+import com.example.ui.components.WavySyncProgressBar
+import com.example.ui.theme.PocketGitThemeTokens
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RepositoriesScreen(
+    repos: List<RepositoryEntity>,
+    activeJobs: Map<String, RepoJobState>,
+    onRepoClick: (RepositoryEntity) -> Unit,
+    onPull: (RepositoryEntity) -> Unit,
+    onFetch: (RepositoryEntity) -> Unit,
+    onOpenSafSync: (RepositoryEntity) -> Unit,
+    onRelinkFolder: (RepositoryEntity) -> Unit,
+    onViewLogs: (RepositoryEntity) -> Unit,
+    onDeleteRepo: (RepositoryEntity) -> Unit,
+    onOpenCloneSheet: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onFixAuth: (RepositoryEntity) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var fabExpanded by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
+
+    val filtered = remember(repos, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) repos else repos.filter {
+            it.displayName.lowercase().contains(q) ||
+                it.remoteUrl.lowercase().contains(q) ||
+                it.currentBranch.lowercase().contains(q)
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            TopAppBar(
+                title = {
+                    if (searchOpen) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Filter repos…") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("repos_search_input"),
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(
+                                                MaterialTheme.colorScheme.primary,
+                                                MaterialTheme.colorScheme.tertiary,
+                                            ),
+                                        ),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.CallSplit,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.headlineSmall,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (repos.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                if (searchOpen) {
+                                    searchQuery = ""
+                                    searchOpen = false
+                                } else {
+                                    searchOpen = true
+                                }
+                            },
+                            modifier = Modifier.testTag("repos_search_toggle"),
+                        ) {
+                            Icon(
+                                imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                                contentDescription = if (searchOpen) "Close search" else "Search repositories",
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Transparent,
+                ),
+            )
+
+            if (repos.isEmpty()) {
+                ReposEmptyState(
+                    onBrowseClick = onOpenBrowser,
+                    onCloneClick = onOpenCloneSheet,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        RepoSummaryBanner(
+                            totalRepos = repos.size,
+                            mirroredCount = repos.count { it.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF },
+                            pendingChanges = repos.sumOf { it.changedFilesCount },
+                            updatesReady = repos.count { it.behindCount > 0 },
+                        )
+                    }
+                    items(filtered, key = { it.repoId }) { repo ->
+                        RepoCard(
+                            repo = repo,
+                            jobState = activeJobs[repo.repoId] ?: RepoJobState.Idle,
+                            onClick = { onRepoClick(repo) },
+                            onPull = { onPull(repo) },
+                            onFetch = { onFetch(repo) },
+                            onOpenSafSync = { onOpenSafSync(repo) },
+                            onRelinkFolder = { onRelinkFolder(repo) },
+                            onViewLogs = { onViewLogs(repo) },
+                            onDelete = { pendingDelete = repo },
+                            onFixAuth = { onFixAuth(repo) },
+                        )
+                    }
+                    if (filtered.isEmpty()) {
+                        item {
+                            Text(
+                                text = "No repositories match \"$searchQuery\".",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 32.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expressive expandable FAB menu
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 16.dp),
+        ) {
+            AnimatedVisibility(
+                visible = fabExpanded,
+                enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            tonalElevation = 4.dp,
+                        ) {
+                            Text(
+                                text = "Browse GitHub / GitLab",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                        SmallFloatingActionButton(
+                            onClick = {
+                                fabExpanded = false
+                                onOpenBrowser()
+                            },
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.testTag("fab_browse_remote"),
+                        ) {
+                            Icon(Icons.Rounded.Explore, contentDescription = "Browse remote repositories")
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            tonalElevation = 4.dp,
+                        ) {
+                            Text(
+                                text = "Clone HTTPS URL",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                        SmallFloatingActionButton(
+                            onClick = {
+                                fabExpanded = false
+                                onOpenCloneSheet()
+                            },
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.testTag("fab_clone_url"),
+                        ) {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = "Clone HTTPS repository")
+                        }
+                    }
+                }
+            }
+
+            if (repos.isEmpty()) {
+                FloatingActionButton(
+                    onClick = { fabExpanded = !fabExpanded },
+                    modifier = Modifier.testTag("repos_fab_menu"),
+                ) {
+                    Icon(
+                        imageVector = if (fabExpanded) Icons.Rounded.Close else Icons.Rounded.Add,
+                        contentDescription = "Add repository",
+                    )
+                }
+            } else {
+                ExtendedFloatingActionButton(
+                    onClick = { fabExpanded = !fabExpanded },
+                    icon = {
+                        Icon(
+                            imageVector = if (fabExpanded) Icons.Rounded.Close else Icons.Rounded.Add,
+                            contentDescription = null,
+                        )
+                    },
+                    text = { Text(if (fabExpanded) "Close" else "Clone") },
+                    modifier = Modifier.testTag("repos_fab_menu"),
+                )
+            }
+        }
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Remove ${target.displayName}?") },
+            text = {
+                Text(
+                    "This deletes the internal Git copy from PocketGit. Any files already mirrored to your picked external folder remain untouched.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteRepo(target)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_delete_repo_button"),
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RepoSummaryBanner(
+    totalRepos: Int,
+    mirroredCount: Int,
+    pendingChanges: Int,
+    updatesReady: Int,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        StatChip(label = "Repos", value = totalRepos.toString(), modifier = Modifier.weight(1f))
+        StatChip(label = "Mirrored", value = mirroredCount.toString(), modifier = Modifier.weight(1f))
+        StatChip(
+            label = "Modified",
+            value = pendingChanges.toString(),
+            highlight = pendingChanges > 0,
+            modifier = Modifier.weight(1f),
+        )
+        StatChip(
+            label = "Behind",
+            value = updatesReady.toString(),
+            highlight = updatesReady > 0,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun StatChip(
+    label: String,
+    value: String,
+    highlight: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (highlight) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else MaterialTheme.colorScheme.surfaceContainerLow
+    val fg = if (highlight) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleLarge,
+            color = fg,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = fg.copy(alpha = 0.72f),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun RepoCard(
+    repo: RepositoryEntity,
+    jobState: RepoJobState,
+    onClick: () -> Unit,
+    onPull: () -> Unit,
+    onFetch: () -> Unit,
+    onOpenSafSync: () -> Unit,
+    onRelinkFolder: () -> Unit,
+    onViewLogs: () -> Unit,
+    onDelete: () -> Unit,
+    onFixAuth: () -> Unit,
+) {
+    val extra = PocketGitThemeTokens.extraColors
+    val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (isRunning) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(20.dp),
+            )
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+            .testTag("repo_card_${repo.repoId}"),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 10.dp, top = 14.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = repo.displayName,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (repo.isShallow) {
+                            Text(
+                                text = "shallow",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        BranchPill(label = repo.currentBranch, isHead = true)
+                        if (repo.headCommitSha.isNotBlank()) {
+                            ShaBadge(sha = repo.headCommitSha)
+                        }
+                        if (repo.behindCount > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(extra.diffHunkBg)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.ArrowDownward, null, tint = extra.diffHunkAccent, modifier = Modifier.size(11.dp))
+                                Text("${repo.behindCount}", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = extra.diffHunkAccent)
+                            }
+                        }
+                        if (repo.aheadCount > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(extra.successBg)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.ArrowUpward, null, tint = extra.successAccent, modifier = Modifier.size(11.dp))
+                                Text("${repo.aheadCount}", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = extra.successAccent)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val subtitle = buildString {
+                        append("Synced ${TimeFormatter.relative(repo.lastFetchedEpochMs)}")
+                        if (repo.changedFilesCount > 0) {
+                            append(" · ${repo.changedFilesCount} changed")
+                        }
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (repo.safAccessLost) extra.conflictBg else MaterialTheme.colorScheme.surfaceContainer)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (repo.safAccessLost) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
+                                contentDescription = null,
+                                tint = if (repo.safAccessLost) extra.conflictAccent else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = if (repo.safAccessLost) "Folder access lost — tap menu to re-link"
+                                else repo.safDisplayName ?: "Mirrored folder",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (repo.safAccessLost) extra.conflictAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    if (jobState is RepoJobState.Failed) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = jobState.error.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (jobState.error.isAuthError) {
+                                TextButton(onClick = onFixAuth) {
+                                    Text("Fix Token")
+                                }
+                            } else if (jobState.error.isSafError) {
+                                TextButton(onClick = onRelinkFolder) {
+                                    Text("Re-link")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Connected Split-Button style: Primary Pull + Overflow dropdown
+                Box {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 6.dp, bottomEnd = 6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 6.dp, bottomEnd = 6.dp))
+                                .clickable(enabled = !isRunning, onClick = onPull)
+                                .testTag("repo_pull_button_${repo.repoId}"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            ) {
+                                if (isRunning) {
+                                    CircularWavyBadge(size = 16.dp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Sync,
+                                        contentDescription = "Pull",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (isRunning) "Sync" else "Pull",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 20.dp, bottomEnd = 20.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .width(36.dp)
+                                .clip(RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 20.dp, bottomEnd = 20.dp))
+                                .clickable(onClick = { menuExpanded = true })
+                                .testTag("repo_menu_button_${repo.repoId}"),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Repository actions",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Fetch only") },
+                            leadingIcon = { Icon(Icons.Rounded.CloudDownload, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onFetch()
+                            },
+                        )
+                        if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safAccessLost) {
+                            DropdownMenuItem(
+                                text = { Text("Sync & preview conflicts") },
+                                leadingIcon = { Icon(Icons.Rounded.Folder, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenSafSync()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (repo.safTreeUri == null) "Link mirror folder" else "Re-link mirror folder") },
+                            leadingIcon = { Icon(Icons.Rounded.Link, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onRelinkFolder()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Activity logs") },
+                            leadingIcon = { Icon(Icons.Rounded.History, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onViewLogs()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Remove repo", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (jobState is RepoJobState.Running) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                ) {
+                    Text(
+                        text = buildString {
+                            append(jobState.phaseTitle)
+                            if (!jobState.detail.isNullOrBlank()) append(" · ${jobState.detail}")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    WavySyncProgressBar(fraction = jobState.fraction)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReposEmptyState(
+    onBrowseClick: () -> Unit,
+    onCloneClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val previewPainter = if (LocalInspectionMode.current) {
+        painterResource(R.drawable.img_empty_repos_hero)
+    } else null
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        AsyncImage(
+            model = R.drawable.img_empty_repos_hero,
+            contentDescription = "PocketGit commit graph illustration",
+            placeholder = previewPainter,
+            error = previewPainter,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    RoundedCornerShape(24.dp),
+                ),
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(
+            text = stringResource(R.string.empty_repos_title),
+            style = MaterialTheme.typography.headlineMedium,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.empty_repos_subtitle),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Button(
+            onClick = onBrowseClick,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("empty_browse_remote_button"),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Icon(Icons.Rounded.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.empty_repos_browse_cta))
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        FilledTonalButton(
+            onClick = onCloneClick,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("empty_clone_url_button"),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.empty_repos_clone_cta))
+        }
+    }
+}
