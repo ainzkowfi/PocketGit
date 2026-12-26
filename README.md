@@ -43,7 +43,8 @@
 The workflow at `.github/workflows/build-release-apk.yml` builds and publishes **raw APKs** (not wrapped in `.zip` artifacts) directly to **GitHub Releases**:
 
 - **Triggers:**
-  - Push a tag matching `v*` (e.g., `git tag v1.1 && git push origin v1.1`) → builds & publishes **Release APK** (`pocketgit-release.apk`) as the latest release.
+  - Push any change to the **`main`** branch → automatically builds & updates the **Release APK** (`pocketgit-release.apk`) and sets the release page description to the newest commits.
+  - Push a tag matching `v*` (e.g., `git tag v1.1 && git push origin v1.1`) → builds & publishes **Release APK** (`pocketgit-release.apk`) with commits since the previous tag as the release description.
   - Manual run from **Actions → Build Release APK → Run workflow** → choose `release` or `debug`.
 - **Automatic In-App Update Feed:** During CI builds, `GITHUB_REPOSITORY` (`owner/repo`) is automatically embedded into `BuildConfig.GITHUB_UPDATE_REPO`, so installed APKs check your repository's releases out of the box.
 

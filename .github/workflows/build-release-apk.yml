@@ -1,7 +1,7 @@
 name: Build Release APK
 
-# APK builds run manually from Actions (defaulting to Release) or on v* release tags,
-# so regular commits never trigger full APK builds.
+# APK builds run automatically on every push to main, on v* release tags,
+# or manually from Actions (defaulting to Release).
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +14,8 @@ on:
           - release
           - debug
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
@@ -32,6 +34,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -173,6 +178,85 @@ jobs:
           echo "tag_name=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
 
+      - name: Generate release notes from newest commits
+        id: notes
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.apk.outputs.tag_name }}
+          BUILD_TYPE: ${{ steps.variant.outputs.build_type }}
+        run: |
+          NOTES_FILE="build-apk-out/release-notes.md"
+          REPO_URL="https://github.com/${REPO_SLUG}"
+          SHORT_SHA=$(git rev-parse --short "$COMMIT_SHA")
+          BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M UTC")
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          {
+            echo "## What's New"
+            echo ""
+            echo "- **Branch / Ref:** \`${REF_NAME}\`"
+            echo "- **Commit:** [\`${SHORT_SHA}\`](${REPO_URL}/commit/${COMMIT_SHA})"
+            echo "- **Variant:** \`${BUILD_TYPE}\`"
+            echo "- **Built:** ${BUILD_TIME}"
+            echo ""
+          } > "$NOTES_FILE"
+
+          # If triggered by a push to main with a valid previous commit, highlight the pushed commits first
+          if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            PUSH_COMMITS=$(git log --no-merges --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" "${BEFORE_SHA}..HEAD" || true)
+            if [ -z "$PUSH_COMMITS" ]; then
+              PUSH_COMMITS=$(git log --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" "${BEFORE_SHA}..HEAD" || true)
+            fi
+            if [ -n "$PUSH_COMMITS" ]; then
+              {
+                echo "### Changes in this push"
+                echo ""
+                printf "%s\n" "$PUSH_COMMITS"
+                echo ""
+                echo "[Full compare](${REPO_URL}/compare/${BEFORE_SHA}...${COMMIT_SHA})"
+                echo ""
+              } >> "$NOTES_FILE"
+            fi
+          fi
+
+          # Always list the newest commits (or commits since the previous v* tag for tag releases)
+          PREV_TAG=$(git tag --list 'v*' --sort=-creatordate | grep -vxF "$RELEASE_TAG" | head -n1 || true)
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]] && [ -n "$PREV_TAG" ]; then
+            RECENT_TITLE="Commits since ${PREV_TAG}"
+            RECENT_COMMITS=$(git log --no-merges -n 30 --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" "${PREV_TAG}..HEAD" || true)
+            if [ -z "$RECENT_COMMITS" ]; then
+              RECENT_COMMITS=$(git log -n 30 --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" "${PREV_TAG}..HEAD" || true)
+            fi
+            COMPARE_LINK="${REPO_URL}/compare/${PREV_TAG}...${RELEASE_TAG}"
+          else
+            RECENT_TITLE="Recent commits"
+            RECENT_COMMITS=$(git log --no-merges -n 15 --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" HEAD || true)
+            if [ -z "$RECENT_COMMITS" ]; then
+              RECENT_COMMITS=$(git log -n 15 --pretty=format:"- [\`%h\`](${REPO_URL}/commit/%H) %s — *%an* (%as)" HEAD || true)
+            fi
+            COMPARE_LINK=""
+          fi
+
+          if [ -n "$RECENT_COMMITS" ]; then
+            {
+              echo "### ${RECENT_TITLE}"
+              echo ""
+              printf "%s\n" "$RECENT_COMMITS"
+              echo ""
+            } >> "$NOTES_FILE"
+            if [ -n "$COMPARE_LINK" ]; then
+              echo "[Full compare](${COMPARE_LINK})" >> "$NOTES_FILE"
+              echo "" >> "$NOTES_FILE"
+            fi
+          fi
+
+          cat "$NOTES_FILE"
+
       - name: Remove stale APK assets from existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -197,12 +281,13 @@ jobs:
           tag_name: ${{ steps.apk.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
           name: PocketGit ${{ steps.apk.outputs.tag_name }}
+          body_path: build-apk-out/release-notes.md
           files: build-apk-out/${{ steps.apk.outputs.apk_filename }}
           fail_on_unmatched_files: true
           draft: false
           prerelease: ${{ steps.variant.outputs.build_type == 'debug' }}
           make_latest: ${{ steps.variant.outputs.build_type == 'release' && 'true' || 'false' }}
-          generate_release_notes: true
+          generate_release_notes: false
 
       - name: Write Direct APK Download Link to Summary
         run: |
