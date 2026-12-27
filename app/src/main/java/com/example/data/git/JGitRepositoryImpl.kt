@@ -17,7 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.eclipse.jgit.api.CreateBranchCommand
 import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.api.ListBranchCommand
 import org.eclipse.jgit.api.MergeCommand
 import org.eclipse.jgit.diff.DiffEntry
 import org.eclipse.jgit.diff.DiffFormatter
@@ -28,9 +30,12 @@ import org.eclipse.jgit.lib.PersonIdent
 import org.eclipse.jgit.lib.ProgressMonitor
 import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.revwalk.RevCommit
+import org.eclipse.jgit.revwalk.RevSort
 import org.eclipse.jgit.revwalk.RevWalk
 import org.eclipse.jgit.transport.CredentialsProvider
+import org.eclipse.jgit.transport.RefSpec
 import org.eclipse.jgit.transport.RemoteRefUpdate
+import org.eclipse.jgit.transport.TagOpt
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
 import org.eclipse.jgit.treewalk.CanonicalTreeParser
 import org.eclipse.jgit.treewalk.EmptyTreeIterator
@@ -154,9 +159,14 @@ class JGitRepositoryImpl(
                 }
                 if (shallow) {
                     cmd.setDepth(1)
+                } else {
+                    cmd.setCloneAllBranches(true)
                 }
                 cmd.call().use { git ->
                     val repo = git.repository
+                    // Ensure fetch refspec always tracks all branches on origin
+                    repo.config.setString("remote", "origin", "fetch", "+refs/heads/*:refs/remotes/origin/*")
+                    repo.config.save()
                     val currentBranch = repo.branch ?: branch?.ifBlank { "main" } ?: "main"
                     val headSha = repo.resolve(Constants.HEAD)?.name.orEmpty()
                     GitResult.Success(Triple(currentBranch, currentBranch, headSha))
@@ -182,6 +192,8 @@ class JGitRepositoryImpl(
                     val creds = authProvider.credentialsFor(remoteUrl, authKeyId)
                     git.fetch()
                         .setCredentialsProvider(creds)
+                        .setRefSpecs(RefSpec("+refs/heads/*:refs/remotes/origin/*"))
+                        .setTagOpt(TagOpt.FETCH_TAGS)
                         .setRemoveDeletedRefs(true)
                         .setProgressMonitor(ThrottledProgressMonitor(isActive, onProgress))
                         .call()
@@ -259,36 +271,81 @@ class JGitRepositoryImpl(
         skip: Int = 0,
         limit: Int = 50,
         branchRef: String? = null,
+        excludeRef: String? = null,
     ): GitResult<List<CommitItem>> = withContext(Dispatchers.IO) {
         try {
             Git.open(repoDir).use { git ->
                 val repo = git.repository
                 val headId = repo.resolve(Constants.HEAD)
-                val refsBySha = buildRefMap(repo, headId)
-                val cmd = git.log().setSkip(skip).setMaxCount(limit)
-                if (!branchRef.isNullOrBlank()) {
-                    repo.resolve(branchRef)?.let { cmd.add(it) }
+                val targetId = if (!branchRef.isNullOrBlank()) {
+                    repo.resolve(branchRef) ?: return@withContext GitResult.Success(emptyList())
                 } else {
-                    cmd.all()
+                    headId ?: return@withContext GitResult.Success(emptyList())
                 }
-                val commits = cmd.call().map { commit ->
-                    val sha = commit.name
-                    CommitItem(
-                        sha = sha,
-                        shortSha = sha.take(7),
-                        shortMessage = commit.shortMessage.orEmpty(),
-                        fullMessage = commit.fullMessage.orEmpty().trim(),
-                        authorName = commit.authorIdent?.name.orEmpty().ifBlank { "Unknown" },
-                        authorEmail = commit.authorIdent?.emailAddress.orEmpty(),
-                        commitTimeEpochMs = commit.commitTime.toLong() * 1000L,
-                        parentShas = commit.parents.map { it.name },
-                        refs = refsBySha[sha].orEmpty(),
-                    )
+                val excludeId = if (!excludeRef.isNullOrBlank()) {
+                    repo.resolve(excludeRef)
+                } else {
+                    null
+                }
+                val refsBySha = buildRefMap(repo, headId)
+                val commits = mutableListOf<CommitItem>()
+                RevWalk(repo).use { rw ->
+                    rw.sort(RevSort.COMMIT_TIME_DESC)
+                    rw.markStart(rw.parseCommit(targetId))
+                    if (excludeId != null && excludeId != targetId) {
+                        rw.markUninteresting(rw.parseCommit(excludeId))
+                    }
+                    var skipped = 0
+                    for (commit in rw) {
+                        if (skipped < skip) {
+                            skipped++
+                            continue
+                        }
+                        if (commits.size >= limit) break
+                        val sha = commit.name
+                        commits.add(
+                            CommitItem(
+                                sha = sha,
+                                shortSha = sha.take(7),
+                                shortMessage = commit.shortMessage.orEmpty(),
+                                fullMessage = commit.fullMessage.orEmpty().trim(),
+                                authorName = commit.authorIdent?.name.orEmpty().ifBlank { "Unknown" },
+                                authorEmail = commit.authorIdent?.emailAddress.orEmpty(),
+                                commitTimeEpochMs = commit.commitTime.toLong() * 1000L,
+                                parentShas = commit.parents.map { it.name },
+                                refs = refsBySha[sha].orEmpty(),
+                            ),
+                        )
+                    }
                 }
                 GitResult.Success(commits)
             }
         } catch (t: Throwable) {
             GitResult.Failure(GitErrorMapper.map(t))
+        }
+    }
+
+    suspend fun getDefaultBranchRef(repoDir: File): String? = withContext(Dispatchers.IO) {
+        try {
+            Git.open(repoDir).use { git ->
+                val repo = git.repository
+                val originHead = repo.exactRef("${Constants.R_REMOTES}origin/HEAD")
+                if (originHead != null && originHead.isSymbolic) {
+                    val target = originHead.target.name
+                    val localEquiv = "${Constants.R_HEADS}${target.removePrefix("${Constants.R_REMOTES}origin/")}"
+                    if (repo.resolve(localEquiv) != null) return@withContext localEquiv
+                    if (repo.resolve(target) != null) return@withContext target
+                }
+                val candidates = listOf(
+                    "${Constants.R_HEADS}main",
+                    "${Constants.R_HEADS}master",
+                    "${Constants.R_REMOTES}origin/main",
+                    "${Constants.R_REMOTES}origin/master",
+                )
+                candidates.firstOrNull { repo.resolve(it) != null }
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -500,24 +557,214 @@ class JGitRepositoryImpl(
         try {
             Git.open(repoDir).use { git ->
                 val current = git.repository.branch
-                val local = git.branchList().call().map { ref ->
-                    val short = Repository.shortenRefName(ref.name)
-                    BranchInfo(
-                        fullName = ref.name,
-                        shortName = short,
-                        isCurrent = short == current,
-                        isRemote = false,
-                        headSha = ref.objectId?.name.orEmpty(),
-                    )
+                val allRefs = git.branchList()
+                    .setListMode(ListBranchCommand.ListMode.ALL)
+                    .call()
+                val localNames = mutableSetOf<String>()
+                val locals = mutableListOf<BranchInfo>()
+                val remotes = mutableListOf<BranchInfo>()
+
+                for (ref in allRefs) {
+                    val name = ref.name
+                    if (name.startsWith(Constants.R_HEADS)) {
+                        val short = name.removePrefix(Constants.R_HEADS)
+                        localNames.add(short)
+                        locals.add(
+                            BranchInfo(
+                                fullName = name,
+                                shortName = short,
+                                isCurrent = short == current,
+                                isRemote = false,
+                                headSha = ref.objectId?.name.orEmpty(),
+                            ),
+                        )
+                    } else if (name.startsWith(Constants.R_REMOTES) && !name.endsWith("/HEAD")) {
+                        val shortRemote = name.removePrefix(Constants.R_REMOTES)
+                        val strippedLocal = shortRemote.substringAfter('/', shortRemote)
+                        // Only show remote branches that don't already have a local branch with the same name
+                        if (strippedLocal !in localNames) {
+                            remotes.add(
+                                BranchInfo(
+                                    fullName = name,
+                                    shortName = shortRemote,
+                                    isCurrent = false,
+                                    isRemote = true,
+                                    headSha = ref.objectId?.name.orEmpty(),
+                                ),
+                            )
+                        }
+                    }
                 }
-                GitResult.Success(local.sortedWith(compareByDescending<BranchInfo> { it.isCurrent }.thenBy { it.shortName }))
+                val combined = locals.sortedWith(compareByDescending<BranchInfo> { it.isCurrent }.thenBy { it.shortName }) +
+                    remotes.sortedBy { it.shortName }
+                GitResult.Success(combined)
             }
         } catch (t: Throwable) {
             GitResult.Failure(GitErrorMapper.map(t))
         }
     }
 
-    suspend fun checkoutBranch(repoId: String, repoDir: File, branchName: String): GitResult<String> = withContext(Dispatchers.IO) {
+    suspend fun getLatestCommit(repoDir: File): CommitItem? = withContext(Dispatchers.IO) {
+        try {
+            Git.open(repoDir).use { git ->
+                val headId = git.repository.resolve(Constants.HEAD) ?: return@withContext null
+                val c = git.log().add(headId).setMaxCount(1).call().firstOrNull() ?: return@withContext null
+                CommitItem(
+                    sha = c.name,
+                    shortSha = c.name.take(7),
+                    shortMessage = c.shortMessage,
+                    fullMessage = c.fullMessage.trim(),
+                    authorName = c.authorIdent.name,
+                    authorEmail = c.authorIdent.emailAddress,
+                    commitTimeEpochMs = c.commitTime.toLong() * 1000L,
+                    parentShas = c.parents.map { it.name },
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun getBranchesOverview(repoDir: File): GitResult<List<com.example.domain.model.BranchOverviewItem>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val listed = (listBranches(repoDir) as? GitResult.Success)?.data ?: emptyList()
+                val baseRef = getDefaultBranchRef(repoDir)
+                Git.open(repoDir).use { git ->
+                    val repo = git.repository
+                    val baseId = baseRef?.let { repo.resolve(it) }
+                    val headId = repo.resolve(Constants.HEAD)
+                    val refMap = buildRefMap(repo, headId)
+                    RevWalk(repo).use { rw ->
+                        val items = listed.map { b ->
+                            val tipId = repo.resolve(b.fullName)
+                            val latest = tipId?.let {
+                                val c = rw.parseCommit(it)
+                                CommitItem(
+                                    sha = c.name,
+                                    shortSha = c.name.take(7),
+                                    shortMessage = c.shortMessage.orEmpty(),
+                                    fullMessage = c.fullMessage.orEmpty().trim(),
+                                    authorName = c.authorIdent?.name.orEmpty().ifBlank { "Unknown" },
+                                    authorEmail = c.authorIdent?.emailAddress.orEmpty(),
+                                    commitTimeEpochMs = c.commitTime.toLong() * 1000L,
+                                    parentShas = c.parents.map { p -> p.name },
+                                    refs = refMap[c.name].orEmpty(),
+                                )
+                            }
+                            val tracking = if (!b.isRemote) {
+                                try {
+                                    BranchTrackingStatus.of(repo, b.shortName)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                            val isBase = baseRef != null && b.fullName == baseRef
+                            val uniqueVsBase = if (!isBase && baseId != null && tipId != null && baseId != tipId) {
+                                countCommitsBetween(repo, baseId.name, tipId.name)
+                            } else {
+                                0
+                            }
+                            com.example.domain.model.BranchOverviewItem(
+                                branch = b,
+                                latestCommit = latest,
+                                aheadCount = tracking?.aheadCount ?: 0,
+                                behindCount = tracking?.behindCount ?: 0,
+                                uniqueCommitsVsBase = uniqueVsBase,
+                                isBaseBranch = isBase,
+                            )
+                        }
+                        GitResult.Success(items)
+                    }
+                }
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+
+    suspend fun getTimelineCommitsBundle(
+        repoDir: File,
+        baseLimit: Int = 80,
+        perBranchLimit: Int = 25,
+    ): Pair<List<CommitItem>, Map<String, List<CommitItem>>> = withContext(Dispatchers.IO) {
+        try {
+            val baseRef = getDefaultBranchRef(repoDir)
+            val listed = (listBranches(repoDir) as? GitResult.Success)?.data ?: emptyList()
+            Git.open(repoDir).use { git ->
+                val repo = git.repository
+                val headId = repo.resolve(Constants.HEAD)
+                val refMap = buildRefMap(repo, headId)
+                val baseId = (baseRef?.let { repo.resolve(it) }) ?: headId
+
+                val baseCommits = mutableListOf<CommitItem>()
+                if (baseId != null) {
+                    RevWalk(repo).use { rw ->
+                        rw.sort(RevSort.COMMIT_TIME_DESC)
+                        rw.markStart(rw.parseCommit(baseId))
+                        for (c in rw) {
+                            if (baseCommits.size >= baseLimit) break
+                            baseCommits.add(
+                                CommitItem(
+                                    sha = c.name,
+                                    shortSha = c.name.take(7),
+                                    shortMessage = c.shortMessage.orEmpty(),
+                                    fullMessage = c.fullMessage.orEmpty().trim(),
+                                    authorName = c.authorIdent?.name.orEmpty().ifBlank { "Unknown" },
+                                    authorEmail = c.authorIdent?.emailAddress.orEmpty(),
+                                    commitTimeEpochMs = c.commitTime.toLong() * 1000L,
+                                    parentShas = c.parents.map { p -> p.name },
+                                    refs = refMap[c.name].orEmpty(),
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                val perBranch = mutableMapOf<String, List<CommitItem>>()
+                for (b in listed) {
+                    if (b.fullName == baseRef) continue
+                    val tipId = repo.resolve(b.fullName) ?: continue
+                    val items = mutableListOf<CommitItem>()
+                    RevWalk(repo).use { rw ->
+                        rw.sort(RevSort.COMMIT_TIME_DESC)
+                        rw.markStart(rw.parseCommit(tipId))
+                        if (baseId != null && baseId != tipId) {
+                            rw.markUninteresting(rw.parseCommit(baseId))
+                        }
+                        for (c in rw) {
+                            if (items.size >= perBranchLimit) break
+                            items.add(
+                                CommitItem(
+                                    sha = c.name,
+                                    shortSha = c.name.take(7),
+                                    shortMessage = c.shortMessage.orEmpty(),
+                                    fullMessage = c.fullMessage.orEmpty().trim(),
+                                    authorName = c.authorIdent?.name.orEmpty().ifBlank { "Unknown" },
+                                    authorEmail = c.authorIdent?.emailAddress.orEmpty(),
+                                    commitTimeEpochMs = c.commitTime.toLong() * 1000L,
+                                    parentShas = c.parents.map { p -> p.name },
+                                    refs = refMap[c.name].orEmpty(),
+                                ),
+                            )
+                        }
+                    }
+                    perBranch[b.fullName] = items
+                }
+                baseCommits to perBranch
+            }
+        } catch (_: Exception) {
+            emptyList<CommitItem>() to emptyMap()
+        }
+    }
+
+    suspend fun checkoutBranch(
+        repoId: String,
+        repoDir: File,
+        branchName: String,
+        isRemote: Boolean = false,
+    ): GitResult<Pair<String, String>> = withContext(Dispatchers.IO) {
         lockManager.lockFor(repoId).withLock {
             try {
                 Git.open(repoDir).use { git ->
@@ -529,9 +776,29 @@ class JGitRepositoryImpl(
                             GitError.DirtyWorkingTree("Commit or discard local changes before switching branches."),
                         )
                     }
-                    git.checkout().setName(branchName).call()
+                    val targetLocalName = if (isRemote) {
+                        branchName.removePrefix("refs/remotes/").substringAfter('/')
+                    } else {
+                        branchName
+                    }
+                    val alreadyLocal = git.repository.findRef("${Constants.R_HEADS}$targetLocalName") != null
+                    if (isRemote && !alreadyLocal) {
+                        val startPoint = if (branchName.startsWith(Constants.R_REMOTES)) {
+                            branchName
+                        } else {
+                            "${Constants.R_REMOTES}$branchName"
+                        }
+                        git.checkout()
+                            .setCreateBranch(true)
+                            .setName(targetLocalName)
+                            .setUpstreamMode(CreateBranchCommand.SetupUpstreamMode.TRACK)
+                            .setStartPoint(startPoint)
+                            .call()
+                    } else {
+                        git.checkout().setName(targetLocalName).call()
+                    }
                     val newHead = git.repository.resolve(Constants.HEAD)?.name.orEmpty()
-                    GitResult.Success(newHead)
+                    GitResult.Success(targetLocalName to newHead)
                 }
             } catch (t: Throwable) {
                 GitResult.Failure(GitErrorMapper.map(t))

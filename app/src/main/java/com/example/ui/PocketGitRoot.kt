@@ -60,6 +60,8 @@ import com.example.core.common.SecurityUtils
 import com.example.core.common.TimeFormatter
 import com.example.core.database.RepositoryEntity
 import com.example.domain.git.UnifiedDiffParser
+import com.example.domain.model.BranchOverviewItem
+import com.example.domain.model.CommitItem
 import com.example.domain.model.FileDiff
 import com.example.domain.model.GitResult
 import com.example.domain.model.IncomingUpdatesInfo
@@ -85,7 +87,11 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 private sealed interface SubScreen {
-    data class RepoDetail(val repoId: String) : SubScreen
+    data class RepoDetail(
+        val repoId: String,
+        val initialBranchRef: String? = null,
+        val initialTab: Int = 0,
+    ) : SubScreen
     data class DiffViewer(
         val repoId: String,
         val title: String,
@@ -128,19 +134,41 @@ fun PocketGitRoot(container: AppContainer) {
     var showUpdateSheet by remember { mutableStateOf(false) }
     var showOnboardingManually by remember { mutableStateOf(false) }
     var incomingUpdatesByRepo by remember { mutableStateOf<Map<String, IncomingUpdatesInfo>>(emptyMap()) }
+    var latestCommitsByRepo by remember { mutableStateOf<Map<String, CommitItem>>(emptyMap()) }
+    var branchCountsByRepo by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var branchOverviewsByRepo by remember { mutableStateOf<Map<String, List<BranchOverviewItem>>>(emptyMap()) }
 
-    val behindSignature = remember(repos) {
-        repos.filter { it.behindCount > 0 }.map { "${it.repoId}:${it.headCommitSha}:${it.behindCount}:${it.lastFetchedEpochMs}" }
+    val reposMetaSignature = remember(repos) {
+        repos.map { "${it.repoId}:${it.headCommitSha}:${it.behindCount}:${it.lastFetchedEpochMs}:${it.currentBranch}" }
     }
-    LaunchedEffect(behindSignature) {
-        val loaded = mutableMapOf<String, IncomingUpdatesInfo>()
-        repos.filter { it.behindCount > 0 }.forEach { r ->
-            val res = container.gitRepository.getIncomingUpdates(File(r.localPath), limit = 10)
-            if (res is GitResult.Success && res.data.commits.isNotEmpty()) {
-                loaded[r.repoId] = res.data
+    LaunchedEffect(reposMetaSignature) {
+        val loadedIncoming = mutableMapOf<String, IncomingUpdatesInfo>()
+        val loadedLatest = mutableMapOf<String, CommitItem>()
+        val loadedBranchCounts = mutableMapOf<String, Int>()
+        val loadedBranchOverviews = mutableMapOf<String, List<BranchOverviewItem>>()
+        repos.forEach { r ->
+            val dir = File(r.localPath)
+            container.gitRepository.getLatestCommit(dir)?.let { loadedLatest[r.repoId] = it }
+            val overviews = (container.gitRepository.getBranchesOverview(dir) as? GitResult.Success)?.data
+            if (overviews != null) {
+                loadedBranchOverviews[r.repoId] = overviews
+                loadedBranchCounts[r.repoId] = overviews.size
+            } else {
+                (container.gitRepository.listBranches(dir) as? GitResult.Success)?.let {
+                    loadedBranchCounts[r.repoId] = it.data.size
+                }
+            }
+            if (r.behindCount > 0) {
+                val res = container.gitRepository.getIncomingUpdates(dir, limit = 10)
+                if (res is GitResult.Success && res.data.commits.isNotEmpty()) {
+                    loadedIncoming[r.repoId] = res.data
+                }
             }
         }
-        incomingUpdatesByRepo = loaded
+        incomingUpdatesByRepo = loadedIncoming
+        latestCommitsByRepo = loadedLatest
+        branchCountsByRepo = loadedBranchCounts
+        branchOverviewsByRepo = loadedBranchOverviews
     }
 
     LaunchedEffect(Unit) {
@@ -365,6 +393,11 @@ fun PocketGitRoot(container: AppContainer) {
                                         authorName = preferences.authorName,
                                         authorEmail = preferences.authorEmail,
                                         gitRepo = container.gitRepository,
+                                        safSyncEngine = container.safSyncEngine,
+                                        apiClient = container.remoteApiClient,
+                                        credentialVault = container.credentialVault,
+                                        initialTab = screen.initialTab,
+                                        initialBranchRef = screen.initialBranchRef,
                                         onBack = { subScreen = null },
                                         onPull = { container.jobCoordinator.startPull(repo) },
                                         onPush = { container.jobCoordinator.startPush(repo) },
@@ -474,7 +507,23 @@ fun PocketGitRoot(container: AppContainer) {
                                         repos = repos,
                                         activeJobs = activeJobs,
                                         incomingUpdates = incomingUpdatesByRepo,
+                                        latestCommits = latestCommitsByRepo,
+                                        branchCounts = branchCountsByRepo,
+                                        branchOverviews = branchOverviewsByRepo,
                                         onRepoClick = { subScreen = SubScreen.RepoDetail(it.repoId) },
+                                        onOpenBranch = { repo, branchRef ->
+                                            subScreen = SubScreen.RepoDetail(
+                                                repoId = repo.repoId,
+                                                initialBranchRef = branchRef,
+                                                initialTab = 0,
+                                            )
+                                        },
+                                        onOpenBranchesTab = { repo ->
+                                            subScreen = SubScreen.RepoDetail(
+                                                repoId = repo.repoId,
+                                                initialTab = 3,
+                                            )
+                                        },
                                         onPull = { container.jobCoordinator.startPull(it) },
                                         onFetch = { container.jobCoordinator.startFetch(it) },
                                         onOpenSafSync = { openConflictPreview(it) },

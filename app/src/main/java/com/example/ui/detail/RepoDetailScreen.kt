@@ -1,5 +1,9 @@
 package com.example.ui.detail
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,11 +36,15 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -43,15 +52,15 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -72,6 +81,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,15 +90,26 @@ import androidx.compose.ui.unit.sp
 import com.example.core.common.TimeFormatter
 import com.example.core.database.CommitBookmarkEntity
 import com.example.core.database.RepositoryEntity
+import com.example.core.security.CredentialVault
+import com.example.core.security.RemoteProviderType
 import com.example.data.git.JGitRepositoryImpl
+import com.example.data.remote.RemoteHostApiClient
+import com.example.data.sync.SafSyncEngineImpl
+import com.example.domain.git.BranchTimelineBuilder
+import com.example.domain.git.BranchTimelineModel
 import com.example.domain.git.CommitGraphLayoutEngine
 import com.example.domain.git.GraphNodeRow
 import com.example.domain.model.BranchInfo
+import com.example.domain.model.BranchOverviewItem
 import com.example.domain.model.CommitItem
+import com.example.domain.model.GitProgress
 import com.example.domain.model.GitResult
 import com.example.domain.model.IncomingUpdatesInfo
+import com.example.domain.model.PullRequestFileChange
+import com.example.domain.model.PullRequestItem
 import com.example.domain.model.RepoFileEntry
 import com.example.domain.model.RepoJobState
+import com.example.domain.model.TimelineBranchTrack
 import com.example.domain.model.WorkingTreeStatus
 import com.example.ui.components.BranchPill
 import com.example.ui.components.CircularWavyBadge
@@ -111,6 +132,11 @@ fun RepoDetailScreen(
     authorName: String,
     authorEmail: String,
     gitRepo: JGitRepositoryImpl,
+    safSyncEngine: SafSyncEngineImpl,
+    apiClient: RemoteHostApiClient,
+    credentialVault: CredentialVault,
+    initialTab: Int = 0,
+    initialBranchRef: String? = null,
     onBack: () -> Unit,
     onPull: () -> Unit,
     onPush: () -> Unit,
@@ -123,10 +149,15 @@ fun RepoDetailScreen(
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val extra = PocketGitThemeTokens.extraColors
     val repoDir = remember(repo.localPath) { File(repo.localPath) }
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=History, 1=Changes, 2=Files
+    var selectedTab by remember(repo.repoId, initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) } // 0=History, 1=Changes, 2=Files, 3=Branches
+    // Default to draggable horizontal Map view unless jumping directly into a specific branch's commit list
+    var historyViewMode by remember(repo.repoId, initialBranchRef) {
+        mutableIntStateOf(if (initialBranchRef.isNullOrBlank()) 0 else 1) // 0=Map, 1=List
+    }
 
     var commits by remember { mutableStateOf<List<CommitItem>>(emptyList()) }
     var graphRows by remember { mutableStateOf<List<GraphNodeRow>>(emptyList()) }
@@ -134,30 +165,180 @@ fun RepoDetailScreen(
     var hasMoreCommits by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf(WorkingTreeStatus(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())) }
     var branches by remember { mutableStateOf<List<BranchInfo>>(emptyList()) }
+    var branchOverviews by remember { mutableStateOf<List<BranchOverviewItem>>(emptyList()) }
+    var loadingBranchOverviews by remember { mutableStateOf(true) }
+    var timelineBaseCommits by remember { mutableStateOf<List<CommitItem>>(emptyList()) }
+    var timelineBranchCommits by remember { mutableStateOf<Map<String, List<CommitItem>>>(emptyMap()) }
+    var pullRequests by remember { mutableStateOf<List<PullRequestItem>>(emptyList()) }
+    var loadingPrs by remember { mutableStateOf(false) }
+    var prStatusMessage by remember { mutableStateOf<String?>(null) }
+    var selectedTrack by remember { mutableStateOf<TimelineBranchTrack?>(null) }
+    var selectedTrackPrFiles by remember { mutableStateOf<List<PullRequestFileChange>>(emptyList()) }
+    var loadingPrFiles by remember { mutableStateOf(false) }
+    var isMergingPr by remember { mutableStateOf(false) }
+    var mergeError by remember { mutableStateOf<String?>(null) }
+    var hasTokenForHost by remember { mutableStateOf(false) }
     var branchMenuOpen by remember { mutableStateOf(false) }
+    var fetchingBranches by remember { mutableStateOf(false) }
+    var lastObservedCurrentBranch by remember(repo.repoId) { mutableStateOf(repo.currentBranch) }
+    var historyBranchRef by remember(repo.repoId, initialBranchRef) {
+        mutableStateOf(initialBranchRef?.takeIf { it.isNotBlank() } ?: "refs/heads/${repo.currentBranch}")
+    }
+    var baseBranchRef by remember(repo.repoId) { mutableStateOf<String?>(null) }
+    var uniqueOnly by remember(repo.repoId) { mutableStateOf(false) }
     var showCreateBranchDialog by remember { mutableStateOf(false) }
     var commitMessage by remember { mutableStateOf("") }
     var currentFolderRel by remember { mutableStateOf("") }
     var fileEntries by remember { mutableStateOf<List<RepoFileEntry>>(emptyList()) }
     var incomingInfo by remember { mutableStateOf<IncomingUpdatesInfo?>(null) }
+    var exportingBranchFullName by remember { mutableStateOf<String?>(null) }
+    var exportProgress by remember { mutableStateOf<GitProgress?>(null) }
+    var pendingExportAfterPick by remember { mutableStateOf<BranchOverviewItem?>(null) }
 
     val bookmarkedShas = remember(bookmarks) { bookmarks.map { it.commitSha }.toSet() }
     val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
+    val currentBranchRef = "refs/heads/${repo.currentBranch}"
+    val viewingCurrentBranch = historyBranchRef == currentBranchRef
+    val viewingBranchLabel = remember(historyBranchRef, branches, repo.currentBranch) {
+        branches.firstOrNull { it.fullName == historyBranchRef }?.shortName
+            ?: historyBranchRef.removePrefix("refs/heads/").removePrefix("refs/remotes/").ifBlank { repo.currentBranch }
+    }
+    val baseBranchLabel = remember(baseBranchRef) {
+        baseBranchRef?.removePrefix("refs/heads/")?.removePrefix("refs/remotes/")
+    }
+    val canFilterUnique = baseBranchRef != null && baseBranchRef != historyBranchRef
+    val hasValidMirrorParent = !repo.safTreeUri.isNullOrBlank() && !repo.safAccessLost
 
-    suspend fun refreshStatusAndBranches() {
+    fun runBranchExport(item: BranchOverviewItem, parentTreeUri: Uri) {
+        scope.launch {
+            exportingBranchFullName = item.branch.fullName
+            exportProgress = GitProgress("Preparing ${item.branch.shortName}…")
+            when (
+                val res = safSyncEngine.exportBranchTreeToSaf(
+                    repoDir = repoDir,
+                    branchFullName = item.branch.fullName,
+                    branchShortName = item.branch.shortName,
+                    parentTreeUri = parentTreeUri,
+                    onProgress = { exportProgress = it },
+                )
+            ) {
+                is GitResult.Success -> {
+                    onNotify("Exported ${res.data.filesExported} files to ${res.data.folderDisplayPath}")
+                }
+                is GitResult.Failure -> {
+                    if (res.error.isSafError) {
+                        onUpdateRepoMeta(repo.copy(safAccessLost = true))
+                    }
+                    onNotify(res.error.message)
+                }
+            }
+            exportingBranchFullName = null
+            exportProgress = null
+        }
+    }
+
+    val branchExportFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        val pending = pendingExportAfterPick
+        pendingExportAfterPick = null
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            } catch (_: Exception) {
+            }
+            val display = safSyncEngine.resolveTreeDisplayName(uri)
+            onUpdateRepoMeta(
+                repo.copy(
+                    safTreeUri = uri.toString(),
+                    safDisplayName = display,
+                    safAccessLost = false,
+                ),
+            )
+            if (pending != null) {
+                runBranchExport(pending, uri)
+            } else {
+                onNotify("Selected export folder: $display")
+            }
+        }
+    }
+
+    suspend fun resolveCredential(): Pair<RemoteProviderType?, String?> {
+        val meta = repo.authKeyId?.let { credentialVault.getCredentialById(it) }
+        val token = repo.authKeyId?.let { credentialVault.getToken(it) }
+        hasTokenForHost = !token.isNullOrBlank()
+        return meta?.providerType to token
+    }
+
+    suspend fun loadPullRequests() {
+        loadingPrs = true
+        val (provider, token) = resolveCredential()
+        when (val res = apiClient.fetchPullRequests(repo.remoteUrl, provider, token)) {
+            is GitResult.Success -> {
+                pullRequests = res.data
+                prStatusMessage = if (res.data.isEmpty()) "No PRs/MRs found on host" else null
+            }
+            is GitResult.Failure -> {
+                prStatusMessage = res.error.message
+            }
+        }
+        loadingPrs = false
+    }
+
+    val timelineModel: BranchTimelineModel = remember(
+        branchOverviews,
+        timelineBaseCommits,
+        timelineBranchCommits,
+        pullRequests,
+        repo.currentBranch,
+        extra.branchLanes.size,
+    ) {
+        BranchTimelineBuilder.build(
+            branchOverviews = branchOverviews,
+            baseCommits = timelineBaseCommits,
+            branchCommitsByFullName = timelineBranchCommits,
+            pullRequests = pullRequests,
+            baseBranchNameFallback = repo.currentBranch,
+            paletteSize = extra.branchLanes.size,
+        )
+    }
+
+    suspend fun refreshStatusAndBranches(): Int {
         (gitRepo.getWorkingTreeStatus(repoDir) as? GitResult.Success)?.let {
             status = it.data
             if (it.data.totalCount != repo.changedFilesCount) {
                 onUpdateRepoMeta(repo.copy(changedFilesCount = it.data.totalCount))
             }
         }
-        (gitRepo.listBranches(repoDir) as? GitResult.Success)?.let { branches = it.data }
+        val fetchedBranches = (gitRepo.listBranches(repoDir) as? GitResult.Success)?.data
+        if (fetchedBranches != null) {
+            branches = fetchedBranches
+        }
+        baseBranchRef = gitRepo.getDefaultBranchRef(repoDir)
+        (gitRepo.getBranchesOverview(repoDir) as? GitResult.Success)?.let {
+            branchOverviews = it.data
+        }
+        val (baseC, perBranchC) = gitRepo.getTimelineCommitsBundle(repoDir)
+        timelineBaseCommits = baseC
+        timelineBranchCommits = perBranchC
+        loadingBranchOverviews = false
+        return fetchedBranches?.size ?: branches.size
     }
 
     suspend fun loadCommits(reset: Boolean) {
         if (reset) loadingCommits = true
         val skip = if (reset) 0 else commits.size
-        when (val res = gitRepo.getLogPage(repoDir, skip = skip, limit = 50)) {
+        val excludeRef = if (uniqueOnly && canFilterUnique) baseBranchRef else null
+        when (
+            val res = gitRepo.getLogPage(
+                repoDir = repoDir,
+                skip = skip,
+                limit = 50,
+                branchRef = historyBranchRef,
+                excludeRef = excludeRef,
+            )
+        ) {
             is GitResult.Success -> {
                 val combined = if (reset) res.data else (commits + res.data).distinctBy { it.sha }
                 commits = combined
@@ -189,15 +370,50 @@ fun RepoDetailScreen(
         }
     }
 
+    // Only reset History branch filter when the user actually switches/creates a branch while viewing this screen
+    LaunchedEffect(repo.repoId, repo.currentBranch) {
+        if (repo.currentBranch != lastObservedCurrentBranch) {
+            lastObservedCurrentBranch = repo.currentBranch
+            historyBranchRef = "refs/heads/${repo.currentBranch}"
+            uniqueOnly = false
+        }
+    }
+
     LaunchedEffect(repo.repoId, repo.headCommitSha, repo.behindCount, jobState is RepoJobState.Succeeded) {
-        loadCommits(reset = true)
         refreshStatusAndBranches()
+        loadCommits(reset = true)
         loadFiles(currentFolderRel)
         incomingInfo = if (repo.behindCount > 0) {
             (gitRepo.getIncomingUpdates(repoDir) as? GitResult.Success)?.data
         } else {
             null
         }
+    }
+
+    LaunchedEffect(repo.repoId, repo.remoteUrl, repo.authKeyId) {
+        loadPullRequests()
+    }
+
+    LaunchedEffect(selectedTrack?.id) {
+        val pr = selectedTrack?.pullRequest
+        mergeError = null
+        if (pr != null) {
+            loadingPrFiles = true
+            selectedTrackPrFiles = emptyList()
+            val (provider, token) = resolveCredential()
+            when (val res = apiClient.fetchPullRequestFiles(repo.remoteUrl, provider, token, pr.number)) {
+                is GitResult.Success -> selectedTrackPrFiles = res.data
+                is GitResult.Failure -> Unit
+            }
+            loadingPrFiles = false
+        } else {
+            selectedTrackPrFiles = emptyList()
+            loadingPrFiles = false
+        }
+    }
+
+    LaunchedEffect(historyBranchRef, uniqueOnly, baseBranchRef) {
+        loadCommits(reset = true)
     }
 
     LaunchedEffect(currentFolderRel) {
@@ -224,16 +440,84 @@ fun RepoDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { branchMenuOpen = true }
+                                .clickable {
+                                    branchMenuOpen = true
+                                    scope.launch { refreshStatusAndBranches() }
+                                }
                                 .padding(vertical = 1.dp),
                         ) {
                             BranchPill(label = repo.currentBranch, isHead = true)
+                            if (branches.size > 1) {
+                                Text(
+                                    text = " +${branches.size - 1}",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             Icon(Icons.Rounded.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
                         }
                         DropdownMenu(expanded = branchMenuOpen, onDismissRequest = { branchMenuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (fetchingBranches) "Fetching branches…" else "Fetch all branches", color = MaterialTheme.colorScheme.primary) },
+                                leadingIcon = {
+                                    if (fetchingBranches) CircularWavyBadge(size = 16.dp)
+                                    else Icon(Icons.Rounded.Refresh, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                },
+                                enabled = !fetchingBranches,
+                                onClick = {
+                                    scope.launch {
+                                        fetchingBranches = true
+                                        when (
+                                            val fRes = gitRepo.fetchRepo(
+                                                repoId = repo.repoId,
+                                                repoDir = repoDir,
+                                                remoteUrl = repo.remoteUrl,
+                                                authKeyId = repo.authKeyId,
+                                                isActive = { true },
+                                                onProgress = {},
+                                            )
+                                        ) {
+                                            is GitResult.Success -> {
+                                                val count = refreshStatusAndBranches()
+                                                onUpdateRepoMeta(
+                                                    repo.copy(
+                                                        aheadCount = fRes.data.ahead,
+                                                        behindCount = fRes.data.behind,
+                                                        lastFetchedEpochMs = System.currentTimeMillis(),
+                                                    ),
+                                                )
+                                                onNotify("Fetched $count branches")
+                                            }
+                                            is GitResult.Failure -> onNotify(fRes.error.message)
+                                        }
+                                        fetchingBranches = false
+                                    }
+                                },
+                            )
                             branches.forEach { b ->
                                 DropdownMenuItem(
-                                    text = { Text(b.shortName, fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp) },
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(b.shortName, fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp)
+                                            if (b.isRemote) {
+                                                Text(
+                                                    text = "remote",
+                                                    fontSize = 10.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    },
+                                    leadingIcon = if (b.isRemote) {
+                                        { Icon(Icons.Rounded.Cloud, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp)) }
+                                    } else null,
                                     trailingIcon = if (b.isCurrent) {
                                         { Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp)) }
                                     } else null,
@@ -241,10 +525,12 @@ fun RepoDetailScreen(
                                         branchMenuOpen = false
                                         if (!b.isCurrent) {
                                             scope.launch {
-                                                when (val res = gitRepo.checkoutBranch(repo.repoId, repoDir, b.shortName)) {
+                                                when (val res = gitRepo.checkoutBranch(repo.repoId, repoDir, b.shortName, isRemote = b.isRemote)) {
                                                     is GitResult.Success -> {
-                                                        onUpdateRepoMeta(repo.copy(currentBranch = b.shortName, headCommitSha = res.data))
-                                                        onNotify("Switched to ${b.shortName}")
+                                                        val (localBranch, newHead) = res.data
+                                                        onUpdateRepoMeta(repo.copy(currentBranch = localBranch, headCommitSha = newHead))
+                                                        refreshStatusAndBranches()
+                                                        onNotify("Switched to $localBranch")
                                                     }
                                                     is GitResult.Failure -> onNotify(res.error.message)
                                                 }
@@ -296,67 +582,242 @@ fun RepoDetailScreen(
             }
         }
 
-        // Expressive segmented tab bar
-        SingleChoiceSegmentedButtonRow(
+        val latestCommitMs = commits.firstOrNull()?.commitTimeEpochMs
+        val lastUpdateMs = when {
+            latestCommitMs != null && latestCommitMs > 0L -> latestCommitMs
+            repo.lastFetchedEpochMs > 0L -> repo.lastFetchedEpochMs
+            else -> 0L
+        }
+        if (lastUpdateMs > 0L) {
+            val labelPrefix = if (latestCommitMs != null && latestCommitMs > 0L) {
+                "Last commit on $viewingBranchLabel"
+            } else {
+                "Last synced"
+            }
+            Text(
+                text = "$labelPrefix · ${TimeFormatter.timestampWithGap(lastUpdateMs)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+        }
+
+        // 4-tab bar: History, Changes, Files, Branches
+        PrimaryTabRow(
+            selectedTabIndex = selectedTab,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(top = 4.dp),
         ) {
             val changeLabel = if (status.totalCount > 0) "Changes (${status.totalCount})" else "Changes"
-            listOf("History", changeLabel, "Files").forEachIndexed { idx, label ->
-                SegmentedButton(
+            val branchLabel = if (branches.size > 1) "Branches (${branches.size})" else "Branches"
+            listOf("History", changeLabel, "Files", branchLabel).forEachIndexed { idx, label ->
+                Tab(
                     selected = selectedTab == idx,
                     onClick = { selectedTab = idx },
-                    shape = SegmentedButtonDefaults.itemShape(idx, 3),
+                    text = {
+                        Text(
+                            text = label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 12.sp,
+                        )
+                    },
                     modifier = Modifier.testTag("detail_tab_$idx"),
-                ) {
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                )
             }
         }
 
         when (selectedTab) {
             0 -> {
-                if (loadingCommits) {
-                    ShimmerSkeletonList(count = 7)
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(start = 8.dp, end = 12.dp, bottom = 24.dp),
+                Column(modifier = Modifier.weight(1f)) {
+                    // Map / List view mode switch
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        FilterChip(
+                            selected = historyViewMode == 0,
+                            onClick = { historyViewMode = 0 },
+                            leadingIcon = { Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Timeline map", fontSize = 12.sp) },
+                            modifier = Modifier.testTag("history_mode_map"),
+                        )
+                        FilterChip(
+                            selected = historyViewMode == 1,
+                            onClick = { historyViewMode = 1 },
+                            leadingIcon = { Icon(Icons.Rounded.ViewList, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Commit list", fontSize = 12.sp) },
+                            modifier = Modifier.testTag("history_mode_list"),
+                        )
+                    }
+
+                    if (historyViewMode == 0) {
                         val incoming = incomingInfo
                         if (incoming != null && incoming.commits.isNotEmpty()) {
-                            item(key = "incoming_updates_card") {
-                                IncomingUpdatesCard(
-                                    info = incoming,
-                                    isPulling = isRunning,
-                                    onPull = onPull,
-                                    onInspectCommit = onOpenCommitDiff,
-                                    modifier = Modifier.padding(start = 8.dp, end = 4.dp, bottom = 10.dp),
+                            IncomingUpdatesCard(
+                                info = incoming,
+                                isPulling = isRunning,
+                                onPull = onPull,
+                                onInspectCommit = onOpenCommitDiff,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                        }
+                        BranchTimelineMap(
+                            model = timelineModel,
+                            prCount = pullRequests.size,
+                            loadingPrs = loadingPrs,
+                            prStatusMessage = prStatusMessage,
+                            onRefreshPrs = {
+                                scope.launch {
+                                    loadPullRequests()
+                                    refreshStatusAndBranches()
+                                }
+                            },
+                            onTrackClick = { track ->
+                                selectedTrack = track
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                    if (branches.size > 1) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.testTag("history_branch_filter_row"),
+                        ) {
+                            items(branches, key = { it.fullName }) { b ->
+                                val selected = historyBranchRef == b.fullName
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        historyBranchRef = b.fullName
+                                        if (b.fullName == baseBranchRef) uniqueOnly = false
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (b.isCurrent) "${b.shortName} (HEAD)" else b.shortName,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                        )
+                                    },
+                                    leadingIcon = if (b.isRemote) {
+                                        { Icon(Icons.Rounded.Cloud, null, modifier = Modifier.size(14.dp)) }
+                                    } else null,
+                                    modifier = Modifier.testTag("history_branch_chip_${b.shortName}"),
                                 )
                             }
                         }
-                        items(graphRows, key = { it.commit.sha }) { row ->
-                            CommitGraphRowItem(
-                                row = row,
-                                laneColors = extra.branchLanes,
-                                isBookmarked = row.commit.sha in bookmarkedShas,
-                                onClick = { onOpenCommitDiff(row.commit) },
-                                onToggleBookmark = { onToggleBookmark(row.commit, row.commit.sha in bookmarkedShas) },
+                    }
+
+                    if (canFilterUnique && baseBranchLabel != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = !uniqueOnly,
+                                onClick = { uniqueOnly = false },
+                                label = { Text("Full branch", fontSize = 12.sp) },
+                                modifier = Modifier.testTag("history_scope_full"),
+                            )
+                            FilterChip(
+                                selected = uniqueOnly,
+                                onClick = { uniqueOnly = true },
+                                label = { Text("Only $viewingBranchLabel", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.testTag("history_scope_unique"),
                             )
                         }
-                        if (hasMoreCommits) {
-                            item {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    FilledTonalButton(onClick = { scope.launch { loadCommits(reset = false) } }) {
-                                        Text("Load older commits")
+                    }
+
+                    if (loadingCommits) {
+                        ShimmerSkeletonList(count = 7)
+                    } else if (commits.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (uniqueOnly && baseBranchLabel != null) {
+                                        "No commits unique to $viewingBranchLabel yet"
+                                    } else {
+                                        "No commits on $viewingBranchLabel"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = if (uniqueOnly && baseBranchLabel != null) {
+                                        "This branch matches $baseBranchLabel with no separate commits."
+                                    } else {
+                                        "Fetch or pull to load commit history for this branch."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (uniqueOnly) {
+                                    FilledTonalButton(onClick = { uniqueOnly = false }) {
+                                        Text("Show full branch history")
                                     }
                                 }
                             }
                         }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(start = 8.dp, end = 12.dp, bottom = 24.dp),
+                        ) {
+                            val incoming = incomingInfo
+                            if (viewingCurrentBranch && incoming != null && incoming.commits.isNotEmpty()) {
+                                item(key = "incoming_updates_card") {
+                                    IncomingUpdatesCard(
+                                        info = incoming,
+                                        isPulling = isRunning,
+                                        onPull = onPull,
+                                        onInspectCommit = onOpenCommitDiff,
+                                        modifier = Modifier.padding(start = 8.dp, end = 4.dp, bottom = 10.dp),
+                                    )
+                                }
+                            }
+                            items(graphRows, key = { it.commit.sha }) { row ->
+                                CommitGraphRowItem(
+                                    row = row,
+                                    laneColors = extra.branchLanes,
+                                    isBookmarked = row.commit.sha in bookmarkedShas,
+                                    onClick = { onOpenCommitDiff(row.commit) },
+                                    onToggleBookmark = { onToggleBookmark(row.commit, row.commit.sha in bookmarkedShas) },
+                                )
+                            }
+                            if (hasMoreCommits) {
+                                item {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        FilledTonalButton(onClick = { scope.launch { loadCommits(reset = false) } }) {
+                                            Text("Load older commits")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     }
                 }
             }
@@ -412,7 +873,167 @@ fun RepoDetailScreen(
                     modifier = Modifier.weight(1f),
                 )
             }
+            3 -> {
+                BranchesTabContent(
+                    items = branchOverviews,
+                    loading = loadingBranchOverviews,
+                    fetchingBranches = fetchingBranches,
+                    mirrorFolderName = repo.safDisplayName,
+                    hasLinkedMirror = hasValidMirrorParent,
+                    exportingBranchFullName = exportingBranchFullName,
+                    exportProgress = exportProgress,
+                    onFetchAllBranches = {
+                        scope.launch {
+                            fetchingBranches = true
+                            when (
+                                val fRes = gitRepo.fetchRepo(
+                                    repoId = repo.repoId,
+                                    repoDir = repoDir,
+                                    remoteUrl = repo.remoteUrl,
+                                    authKeyId = repo.authKeyId,
+                                    isActive = { true },
+                                    onProgress = {},
+                                )
+                            ) {
+                                is GitResult.Success -> {
+                                    val count = refreshStatusAndBranches()
+                                    onUpdateRepoMeta(
+                                        repo.copy(
+                                            aheadCount = fRes.data.ahead,
+                                            behindCount = fRes.data.behind,
+                                            lastFetchedEpochMs = System.currentTimeMillis(),
+                                        ),
+                                    )
+                                    onNotify("Fetched $count branches")
+                                }
+                                is GitResult.Failure -> onNotify(fRes.error.message)
+                            }
+                            fetchingBranches = false
+                        }
+                    },
+                    onCreateBranch = { showCreateBranchDialog = true },
+                    onViewBranchHistory = { item ->
+                        historyBranchRef = item.branch.fullName
+                        if (item.isBaseBranch) uniqueOnly = false
+                        selectedTab = 0
+                    },
+                    onCheckoutBranch = { item ->
+                        scope.launch {
+                            when (
+                                val res = gitRepo.checkoutBranch(
+                                    repo.repoId,
+                                    repoDir,
+                                    item.branch.shortName,
+                                    isRemote = item.branch.isRemote,
+                                )
+                            ) {
+                                is GitResult.Success -> {
+                                    val (localBranch, newHead) = res.data
+                                    onUpdateRepoMeta(repo.copy(currentBranch = localBranch, headCommitSha = newHead))
+                                    refreshStatusAndBranches()
+                                    onNotify("Switched to $localBranch")
+                                }
+                                is GitResult.Failure -> onNotify(res.error.message)
+                            }
+                        }
+                    },
+                    onExportBranchFolder = { item ->
+                        val existingUri = repo.safTreeUri
+                        if (hasValidMirrorParent && !existingUri.isNullOrBlank()) {
+                            runBranchExport(item, Uri.parse(existingUri))
+                        } else {
+                            pendingExportAfterPick = item
+                            branchExportFolderPicker.launch(null)
+                        }
+                    },
+                    onPickMirrorParent = {
+                        pendingExportAfterPick = null
+                        branchExportFolderPicker.launch(null)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
+    }
+
+    selectedTrack?.let { track ->
+        BranchTimelineDetailSheet(
+            track = track,
+            prFiles = selectedTrackPrFiles,
+            loadingPrFiles = loadingPrFiles,
+            isMergingPr = isMergingPr,
+            mergeError = mergeError,
+            canMergePr = hasTokenForHost,
+            onMergePr = { method, title ->
+                val pr = track.pullRequest ?: return@BranchTimelineDetailSheet
+                scope.launch {
+                    isMergingPr = true
+                    mergeError = null
+                    val (provider, token) = resolveCredential()
+                    when (
+                        val res = apiClient.mergePullRequest(
+                            remoteUrl = repo.remoteUrl,
+                            provider = provider,
+                            token = token,
+                            number = pr.number,
+                            method = method,
+                            commitTitle = title,
+                        )
+                    ) {
+                        is GitResult.Success -> {
+                            onNotify(res.data)
+                            selectedTrack = null
+                            // Sync remote Git refs & PR list so the map reflects the merge immediately
+                            gitRepo.fetchRepo(
+                                repoId = repo.repoId,
+                                repoDir = repoDir,
+                                remoteUrl = repo.remoteUrl,
+                                authKeyId = repo.authKeyId,
+                                isActive = { true },
+                                onProgress = {},
+                            )
+                            loadPullRequests()
+                            refreshStatusAndBranches()
+                        }
+                        is GitResult.Failure -> {
+                            mergeError = res.error.message
+                        }
+                    }
+                    isMergingPr = false
+                }
+            },
+            onInspectCommit = onOpenCommitDiff,
+            onOpenInListView = {
+                track.fullBranchRef?.let { ref ->
+                    historyBranchRef = ref
+                    if (ref == baseBranchRef) uniqueOnly = false
+                }
+                historyViewMode = 1
+            },
+            onCheckoutBranch = {
+                val ref = track.fullBranchRef ?: return@BranchTimelineDetailSheet
+                val branchName = track.shortBranchName.substringAfter(' ')
+                scope.launch {
+                    when (
+                        val res = gitRepo.checkoutBranch(
+                            repo.repoId,
+                            repoDir,
+                            if (track.isRemoteOnly) ref.removePrefix("refs/remotes/") else branchName,
+                            isRemote = track.isRemoteOnly,
+                        )
+                    ) {
+                        is GitResult.Success -> {
+                            val (localBranch, newHead) = res.data
+                            onUpdateRepoMeta(repo.copy(currentBranch = localBranch, headCommitSha = newHead))
+                            refreshStatusAndBranches()
+                            onNotify("Switched to $localBranch")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                }
+            },
+            onDismiss = { selectedTrack = null },
+        )
     }
 
     if (showCreateBranchDialog) {

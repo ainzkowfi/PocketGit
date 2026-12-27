@@ -9,6 +9,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.example.core.common.SecurityUtils
 import com.example.core.database.FileBaselineDao
 import com.example.core.database.FileBaselineEntity
+import com.example.domain.model.BranchExportResult
 import com.example.domain.model.ConflictChoice
 import com.example.domain.model.GitError
 import com.example.domain.model.GitProgress
@@ -18,6 +19,9 @@ import com.example.domain.model.SyncPlan
 import com.example.domain.model.SyncPlanItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.revwalk.RevWalk
+import org.eclipse.jgit.treewalk.TreeWalk
 import java.io.File
 import java.security.MessageDigest
 
@@ -133,6 +137,102 @@ class SafSyncEngineImpl(
                     "Couldn't create \"$folderName\": ${t.message ?: "use the picker's New folder button."}",
                 ),
             )
+        }
+    }
+
+    /**
+     * Exports the tracked files of a specific Git branch straight from its commit tree into
+     * `<parentTreeUri>/<sanitized-branch-name>/` without modifying the working tree or cloning duplicates.
+     */
+    suspend fun exportBranchTreeToSaf(
+        repoDir: File,
+        branchFullName: String,
+        branchShortName: String,
+        parentTreeUri: Uri,
+        isActive: () -> Boolean = { true },
+        onProgress: (GitProgress) -> Unit = {},
+    ): GitResult<BranchExportResult> = withContext(Dispatchers.IO) {
+        val folderName = sanitizeFolderName(branchShortName.replace('/', '-')) ?: "branch"
+        val subResult = createSubfolderTreeUri(parentTreeUri, folderName)
+        val (branchTreeUri, displayPath) = when (subResult) {
+            is GitResult.Success -> subResult.data
+            is GitResult.Failure -> return@withContext subResult
+        }
+
+        try {
+            val rootDocId = DocumentsContract.getTreeDocumentId(branchTreeUri)
+            val dirCache = mutableMapOf("" to rootDocId)
+            val childrenCache = mutableMapOf<String, MutableMap<String, SafDocEntry>>()
+
+            Git.open(repoDir).use { git ->
+                val repo = git.repository
+                val branchObjId = repo.resolve(branchFullName)
+                    ?: return@withContext GitResult.Failure(GitError.Validation("Branch \"$branchShortName\" not found locally."))
+
+                RevWalk(repo).use { rw ->
+                    val commit = rw.parseCommit(branchObjId)
+                    // First pass: collect file entries so we can show accurate progress
+                    val entries = mutableListOf<Pair<String, org.eclipse.jgit.lib.ObjectId>>()
+                    TreeWalk(repo).use { tw ->
+                        tw.addTree(commit.tree)
+                        tw.isRecursive = true
+                        while (tw.next()) {
+                            val rel = tw.pathString
+                            if (!shouldIgnore(rel) && !tw.isSubtree) {
+                                entries.add(rel to tw.getObjectId(0))
+                            }
+                        }
+                    }
+
+                    val total = entries.size.coerceAtLeast(1)
+                    var exported = 0
+                    entries.forEachIndexed { idx, (rel, blobId) ->
+                        if (!isActive()) return@withContext GitResult.Failure(GitError.Cancelled())
+                        if (idx % 10 == 0 || idx == entries.lastIndex) {
+                            onProgress(
+                                GitProgress(
+                                    taskTitle = "Exporting $branchShortName",
+                                    completed = idx + 1,
+                                    total = entries.size,
+                                    fraction = (idx + 1).toFloat() / total.toFloat(),
+                                    detail = "${idx + 1}/${entries.size} · ${rel.substringAfterLast('/')}",
+                                ),
+                            )
+                        }
+
+                        val parentRel = rel.substringBeforeLast('/', "")
+                        val fileName = rel.substringAfterLast('/')
+                        val parentDocId = ensureDirDocId(branchTreeUri, parentRel, dirCache, childrenCache)
+                        val siblings = childrenCache.getOrPut(parentRel) { queryChildren(branchTreeUri, parentDocId) }
+                        val existing = siblings[fileName]
+                        val loader = repo.open(blobId)
+
+                        val targetUri: Uri = if (existing != null && !existing.isDirectory) {
+                            DocumentsContract.buildDocumentUriUsingTree(branchTreeUri, existing.documentId)
+                        } else {
+                            val ext = fileName.substringAfterLast('.', "").lowercase()
+                            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(branchTreeUri, parentDocId)
+                            val created = DocumentsContract.createDocument(resolver, parentUri, mime, fileName)
+                                ?: error("Unable to create $rel")
+                            val newId = DocumentsContract.getDocumentId(created)
+                            siblings[fileName] = SafDocEntry(newId, fileName, false, loader.size, System.currentTimeMillis(), mime)
+                            created
+                        }
+
+                        resolver.openOutputStream(targetUri, "wt")?.use { out ->
+                            loader.copyTo(out)
+                        } ?: error("Cannot write $rel")
+                        exported++
+                    }
+
+                    GitResult.Success(BranchExportResult(folderDisplayPath = displayPath, filesExported = exported))
+                }
+            }
+        } catch (se: SecurityException) {
+            GitResult.Failure(GitError.SafPermissionLost("Folder access was revoked. Please pick a folder again."))
+        } catch (t: Throwable) {
+            GitResult.Failure(GitError.Unknown(SecurityUtils.scrubTokens(t.message ?: "Branch export failed.")))
         }
     }
 

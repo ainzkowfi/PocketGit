@@ -30,6 +30,79 @@ object TimeFormatter {
     fun shortDate(epochMs: Long): String =
         SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(epochMs))
 
+    fun fullTimestamp(epochMs: Long, includeTime: Boolean = true): String {
+        val pattern = if (includeTime) "MMM d, yyyy · HH:mm" else "MMM d, yyyy"
+        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(epochMs))
+    }
+
+    /**
+     * Human-friendly gap between [epochMs] and [nowMs] (e.g. "18m ago", "3h 12m ago", "4d 6h ago").
+     */
+    fun elapsedGap(epochMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        if (epochMs <= 0L) return "Never"
+        val totalMinutes = ((nowMs - epochMs).coerceAtLeast(0L)) / 60_000L
+        if (totalMinutes < 1L) return "just now"
+        val totalHours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        if (totalHours < 1L) return "${minutes}m ago"
+        val totalDays = totalHours / 24L
+        val hours = totalHours % 24L
+        if (totalDays < 1L) {
+            return if (minutes > 0L) "${totalHours}h ${minutes}m ago" else "${totalHours}h ago"
+        }
+        if (totalDays < 30L) {
+            return if (hours > 0L) "${totalDays}d ${hours}h ago" else "${totalDays}d ago"
+        }
+        val months = totalDays / 30L
+        val remDays = totalDays % 30L
+        if (months < 12L) {
+            return if (remDays > 0L) "${months}mo ${remDays}d ago" else "${months}mo ago"
+        }
+        val years = months / 12L
+        val remMonths = months % 12L
+        return if (remMonths > 0L) "${years}y ${remMonths}mo ago" else "${years}y ago"
+    }
+
+    fun timestampWithGap(epochMs: Long, includeTime: Boolean = true): String {
+        if (epochMs <= 0L) return "Never"
+        return "${fullTimestamp(epochMs, includeTime)} (${elapsedGap(epochMs)})"
+    }
+
+    /**
+     * Parses GitHub/GitLab ISO-8601 timestamps (with or without time/millis/offset) safely on API 24+.
+     */
+    fun parseIsoEpochMs(iso: String): Long? {
+        val clean = iso.trim()
+        if (clean.isEmpty()) return null
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        // Normalize trailing "Z" and strip fractional seconds for reliable SimpleDateFormat parsing
+        val normalized = clean
+            .replace(Regex("\\.\\d+(?=[Z+-])"), "")
+            .replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssZ",
+            "yyyy-MM-dd",
+        )
+        for (pattern in patterns) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    timeZone = utc
+                }
+                val parsed = sdf.parse(normalized)
+                if (parsed != null) return parsed.time
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    fun isoTimestampWithGap(iso: String): String? {
+        val ms = parseIsoEpochMs(iso) ?: return null
+        return timestampWithGap(ms, includeTime = iso.contains('T'))
+    }
+
     fun formatBytes(bytes: Long): String = when {
         bytes < 1024L -> "$bytes B"
         bytes < 1024L * 1024L -> String.format(Locale.getDefault(), "%.1f KB", bytes / 1024f)

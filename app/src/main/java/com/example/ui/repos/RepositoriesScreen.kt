@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Explore
@@ -90,6 +91,8 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.common.TimeFormatter
 import com.example.core.database.RepositoryEntity
+import com.example.domain.model.BranchOverviewItem
+import com.example.domain.model.CommitItem
 import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoJobState
 import com.example.ui.components.BranchPill
@@ -105,7 +108,12 @@ fun RepositoriesScreen(
     repos: List<RepositoryEntity>,
     activeJobs: Map<String, RepoJobState>,
     incomingUpdates: Map<String, IncomingUpdatesInfo>,
+    latestCommits: Map<String, CommitItem>,
+    branchCounts: Map<String, Int>,
+    branchOverviews: Map<String, List<BranchOverviewItem>>,
     onRepoClick: (RepositoryEntity) -> Unit,
+    onOpenBranch: (RepositoryEntity, String) -> Unit,
+    onOpenBranchesTab: (RepositoryEntity) -> Unit,
     onPull: (RepositoryEntity) -> Unit,
     onFetch: (RepositoryEntity) -> Unit,
     onOpenSafSync: (RepositoryEntity) -> Unit,
@@ -229,7 +237,12 @@ fun RepositoriesScreen(
                             repo = repo,
                             jobState = activeJobs[repo.repoId] ?: RepoJobState.Idle,
                             incomingInfo = incomingUpdates[repo.repoId],
+                            latestCommit = latestCommits[repo.repoId],
+                            branchCount = branchCounts[repo.repoId] ?: 1,
+                            branchOverviews = branchOverviews[repo.repoId].orEmpty(),
                             onClick = { onRepoClick(repo) },
+                            onOpenBranch = { branchRef -> onOpenBranch(repo, branchRef) },
+                            onOpenBranchesTab = { onOpenBranchesTab(repo) },
                             onPull = { onPull(repo) },
                             onFetch = { onFetch(repo) },
                             onOpenSafSync = { onOpenSafSync(repo) },
@@ -448,7 +461,12 @@ private fun RepoCard(
     repo: RepositoryEntity,
     jobState: RepoJobState,
     incomingInfo: IncomingUpdatesInfo?,
+    latestCommit: CommitItem?,
+    branchCount: Int,
+    branchOverviews: List<BranchOverviewItem>,
     onClick: () -> Unit,
+    onOpenBranch: (String) -> Unit,
+    onOpenBranchesTab: () -> Unit,
     onPull: () -> Unit,
     onFetch: () -> Unit,
     onOpenSafSync: () -> Unit,
@@ -461,6 +479,7 @@ private fun RepoCard(
     val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
     var menuExpanded by remember { mutableStateOf(false) }
     var incomingExpanded by remember { mutableStateOf(false) }
+    var branchesExpanded by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -519,6 +538,29 @@ private fun RepoCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         BranchPill(label = repo.currentBranch, isHead = true)
+                        if (branchCount > 1) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .clickable { branchesExpanded = !branchesExpanded }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("repo_branches_toggle_${repo.repoId}"),
+                            ) {
+                                Text(
+                                    text = "$branchCount branches",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Icon(
+                                    imageVector = if (branchesExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = if (branchesExpanded) "Hide branches" else "Show branches",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
                         if (repo.headCommitSha.isNotBlank()) {
                             ShaBadge(sha = repo.headCommitSha)
                         }
@@ -551,7 +593,7 @@ private fun RepoCard(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     val subtitle = buildString {
-                        append("Synced ${TimeFormatter.relative(repo.lastFetchedEpochMs)}")
+                        append("Updated ${TimeFormatter.timestampWithGap(repo.lastFetchedEpochMs)}")
                         if (repo.changedFilesCount > 0) {
                             append(" · ${repo.changedFilesCount} changed")
                         }
@@ -560,7 +602,7 @@ private fun RepoCard(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
 
@@ -744,6 +786,182 @@ private fun RepoCard(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     WavySyncProgressBar(fraction = jobState.fraction)
+                }
+            }
+
+            AnimatedVisibility(
+                visible = branchesExpanded && branchOverviews.isNotEmpty(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Branches (${branchOverviews.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "Manage & export →",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onOpenBranchesTab)
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
+                    branchOverviews.take(6).forEach { bItem ->
+                        val b = bItem.branch
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.7f))
+                                .clickable { onOpenBranch(b.fullName) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    if (b.isRemote) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Cloud,
+                                            contentDescription = "Remote branch",
+                                            tint = MaterialTheme.colorScheme.tertiary,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = b.shortName,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (b.isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (b.isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (b.isCurrent) {
+                                        Text(
+                                            text = "HEAD",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                    if (bItem.uniqueCommitsVsBase > 0) {
+                                        Text(
+                                            text = "+${bItem.uniqueCommitsVsBase}",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(MaterialTheme.colorScheme.secondaryContainer)
+                                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
+                                bItem.latestCommit?.let { lc ->
+                                    Text(
+                                        text = lc.shortMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${lc.authorName} · ${TimeFormatter.timestampWithGap(lc.commitTimeEpochMs)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (bItem.behindCount > 0 || bItem.aheadCount > 0) {
+                                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (bItem.behindCount > 0) {
+                                        Text("↓${bItem.behindCount}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = extra.diffHunkAccent)
+                                    }
+                                    if (bItem.aheadCount > 0) {
+                                        Text("↑${bItem.aheadCount}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = extra.successAccent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (branchOverviews.size > 6) {
+                        Text(
+                            text = "+${branchOverviews.size - 6} more branches — tap Manage & export",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (latestCommit != null && !branchesExpanded && (repo.behindCount == 0 || incomingInfo == null || incomingInfo.commits.isEmpty())) {
+                val bodySnippet = latestCommit.fullMessage
+                    .removePrefix(latestCommit.shortMessage)
+                    .trim()
+                    .lineSequence()
+                    .firstOrNull { it.isNotBlank() }
+                    .orEmpty()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.7f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = latestCommit.shortMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (bodySnippet.isNotBlank()) {
+                        Text(
+                            text = bodySnippet,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = "${repo.currentBranch} · ${latestCommit.authorName} · ${TimeFormatter.timestampWithGap(latestCommit.commitTimeEpochMs)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 

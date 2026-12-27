@@ -92,6 +92,82 @@ data class BranchInfo(
     val headSha: String,
 )
 
+data class BranchOverviewItem(
+    val branch: BranchInfo,
+    val latestCommit: CommitItem?,
+    val aheadCount: Int = 0,
+    val behindCount: Int = 0,
+    val uniqueCommitsVsBase: Int = 0,
+    val isBaseBranch: Boolean = false,
+)
+
+data class BranchExportResult(
+    val folderDisplayPath: String,
+    val filesExported: Int,
+)
+
+enum class PullRequestState {
+    OPEN,
+    MERGED,
+    CLOSED,
+}
+
+enum class MergeMethod(val apiValue: String, val label: String) {
+    MERGE("merge", "Merge commit"),
+    SQUASH("squash", "Squash & merge"),
+    REBASE("rebase", "Rebase & merge"),
+}
+
+data class PullRequestItem(
+    val number: Int,
+    val title: String,
+    val body: String,
+    val state: PullRequestState,
+    val isDraft: Boolean,
+    val sourceBranch: String,
+    val targetBranch: String,
+    val headSha: String,
+    val author: String,
+    val createdAtIso: String,
+    val mergedAtIso: String?,
+    val closedAtIso: String?,
+    val webUrl: String,
+    val isGitLab: Boolean = false,
+)
+
+data class PullRequestFileChange(
+    val filename: String,
+    val status: String,
+    val additions: Int,
+    val deletions: Int,
+)
+
+enum class TimelineBranchStatus(val label: String) {
+    BASE("Base"),
+    ACTIVE("Active"),
+    MERGED("Merged"),
+    MERGED_DELETED("Merged · Deleted"),
+    CLOSED_DELETED("Closed · Deleted"),
+}
+
+data class TimelineBranchTrack(
+    val id: String,
+    val title: String,
+    val shortBranchName: String,
+    val fullBranchRef: String?, // null if branch is deleted from Git
+    val status: TimelineBranchStatus,
+    val baseBranchName: String,
+    val isCurrentHead: Boolean,
+    val isRemoteOnly: Boolean,
+    val startEpochMs: Long,
+    val endEpochMs: Long,
+    val isEnded: Boolean, // true when merged or closed
+    val commits: List<CommitItem>,
+    val pullRequest: PullRequestItem?,
+    val laneIndex: Int,
+    val colorIndex: Int,
+)
+
 data class AheadBehind(
     val ahead: Int,
     val behind: Int,
