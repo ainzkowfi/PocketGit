@@ -14,20 +14,23 @@ import com.example.data.update.AppUpdateManager
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
-    val database: AppDatabase = AppDatabase.build(appContext)
-    val credentialVault: CredentialVault = CredentialVault(appContext)
-    val authProvider: PatAuthProvider = PatAuthProvider(credentialVault)
-    val gitRepository: JGitRepositoryImpl = JGitRepositoryImpl(authProvider)
-    val branchMirrorStore: BranchMirrorStore = BranchMirrorStore(appContext)
-    val safSyncEngine: SafSyncEngineImpl = SafSyncEngineImpl(appContext, database.fileBaselineDao(), branchMirrorStore)
-    val remoteApiClient: RemoteHostApiClient = RemoteHostApiClient()
-    val remoteRepoCache: RemoteRepoCache = RemoteRepoCache(appContext)
-    val updateManager: AppUpdateManager = AppUpdateManager(appContext, credentialVault)
-    val jobCoordinator: GitJobCoordinator = GitJobCoordinator(
-        context = appContext,
-        repositoryDao = database.repositoryDao(),
-        syncLogDao = database.syncLogDao(),
-        gitRepo = gitRepository,
-        safSyncEngine = safSyncEngine,
-    )
+    val database: AppDatabase by lazy { AppDatabase.build(appContext) }
+    val credentialVault: CredentialVault by lazy { CredentialVault(appContext) }
+    val authProvider: PatAuthProvider by lazy { PatAuthProvider(credentialVault) }
+    val gitRepository: JGitRepositoryImpl by lazy { JGitRepositoryImpl(authProvider) }
+    val branchMirrorStore: BranchMirrorStore by lazy { BranchMirrorStore(appContext) }
+    val safSyncEngine: SafSyncEngineImpl by lazy { SafSyncEngineImpl(appContext, database.fileBaselineDao(), branchMirrorStore) }
+    val remoteApiClient: RemoteHostApiClient by lazy { RemoteHostApiClient() }
+    val remoteRepoCache: RemoteRepoCache by lazy { RemoteRepoCache(appContext) }
+    val updateManager: AppUpdateManager by lazy { AppUpdateManager(appContext, credentialVault) }
+    val jobCoordinator: GitJobCoordinator by lazy {
+        GitJobCoordinator(
+            context = appContext,
+            repositoryDao = database.repositoryDao(),
+            syncLogDao = database.syncLogDao(),
+            gitRepo = gitRepository,
+            safSyncEngine = safSyncEngine,
+            branchMirrorStore = branchMirrorStore,
+        )
+    }
 }

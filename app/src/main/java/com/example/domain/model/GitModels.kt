@@ -99,6 +99,7 @@ data class BranchOverviewItem(
     val behindCount: Int = 0,
     val uniqueCommitsVsBase: Int = 0,
     val isBaseBranch: Boolean = false,
+    val remoteHeadSha: String? = null,
 )
 
 data class BranchExportResult(
@@ -106,6 +107,8 @@ data class BranchExportResult(
     val filesExported: Int,
     val subfolderName: String = "",
     val syncedCommitSha: String = "",
+    val repoFolderName: String = "",
+    val skippedUnchanged: Boolean = false,
 )
 
 enum class PullRequestState {

@@ -91,8 +91,11 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.common.TimeFormatter
 import com.example.core.database.RepositoryEntity
+import com.example.data.sync.BranchMirrorLink
+import com.example.data.sync.WorkspaceRoot
 import com.example.domain.model.BranchOverviewItem
 import com.example.domain.model.CommitItem
+import com.example.domain.model.GitProgress
 import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoJobState
 import com.example.ui.components.BranchPill
@@ -111,6 +114,13 @@ fun RepositoriesScreen(
     latestCommits: Map<String, CommitItem>,
     branchCounts: Map<String, Int>,
     branchOverviews: Map<String, List<BranchOverviewItem>>,
+    mirrorLinks: List<BranchMirrorLink>,
+    workspaceRoot: WorkspaceRoot?,
+    syncingBranchKey: String?,
+    syncingBranchProgress: GitProgress?,
+    onSyncBranchMirror: (RepositoryEntity, BranchMirrorLink) -> Unit,
+    onUnlinkBranchMirror: (BranchMirrorLink) -> Unit,
+    onPickWorkspaceFolder: () -> Unit,
     onRepoClick: (RepositoryEntity) -> Unit,
     onOpenBranch: (RepositoryEntity, String) -> Unit,
     onOpenBranchesTab: (RepositoryEntity) -> Unit,
@@ -130,12 +140,17 @@ fun RepositoriesScreen(
     var fabExpanded by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
 
-    val filtered = remember(repos, searchQuery) {
+    val linksByRepo = remember(mirrorLinks) {
+        mirrorLinks.groupBy { it.repoId }
+    }
+
+    val filtered = remember(repos, searchQuery, linksByRepo) {
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) repos else repos.filter {
-            it.displayName.lowercase().contains(q) ||
-                it.remoteUrl.lowercase().contains(q) ||
-                it.currentBranch.lowercase().contains(q)
+        if (q.isEmpty()) repos else repos.filter { repo ->
+            repo.displayName.lowercase().contains(q) ||
+                repo.remoteUrl.lowercase().contains(q) ||
+                repo.currentBranch.lowercase().contains(q) ||
+                linksByRepo[repo.repoId].orEmpty().any { it.branchShortName.lowercase().contains(q) }
         }
     }
 
@@ -219,39 +234,108 @@ fun RepositoriesScreen(
                     modifier = Modifier.weight(1f),
                 )
             } else {
+                val reposById = remember(repos) { repos.associateBy { it.repoId } }
+                val otherBranchEntries = remember(filtered, linksByRepo, reposById) {
+                    val visibleIds = filtered.map { it.repoId }.toSet()
+                    linksByRepo
+                        .filterKeys { it in visibleIds }
+                        .flatMap { (repoId, links) ->
+                            val repo = reposById[repoId] ?: return@flatMap emptyList()
+                            val currentRef = "refs/heads/${repo.currentBranch}"
+                            links
+                                .filter { it.branchFullName != currentRef }
+                                .sortedBy { it.branchShortName.lowercase() }
+                                .map { repo to it }
+                        }
+                }
+                val modifiedTotal = repos.sumOf { it.changedFilesCount }
+                val behindRepos = repos.count { it.behindCount > 0 }
+                val summaryText = buildString {
+                    append("${repos.size} ${if (repos.size == 1) "repo" else "repos"}")
+                    if (modifiedTotal > 0) append(" · $modifiedTotal modified")
+                    if (behindRepos > 0) append(" · $behindRepos behind")
+                    if (otherBranchEntries.isNotEmpty()) {
+                        append(" · ${otherBranchEntries.size} extra ${if (otherBranchEntries.size == 1) "branch" else "branches"}")
+                    }
+                }
+
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    item {
-                        RepoSummaryBanner(
-                            totalRepos = repos.size,
-                            mirroredCount = repos.count { it.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF },
-                            pendingChanges = repos.sumOf { it.changedFilesCount },
-                            updatesReady = repos.count { it.behindCount > 0 },
+                    item(key = "workspace_banner") {
+                        WorkspaceDirectoryBanner(
+                            workspaceRoot = workspaceRoot,
+                            statusSummary = summaryText,
+                            onPickWorkspaceFolder = onPickWorkspaceFolder,
                         )
                     }
-                    items(filtered, key = { it.repoId }) { repo ->
+
+                    if (filtered.isNotEmpty()) {
+                        item(key = "section_repos") {
+                            ReposSectionHeader(
+                                title = "Repositories",
+                                count = filtered.size,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+
+                    items(filtered, key = { "repo_${it.repoId}" }) { repo ->
+                        val currentLink = linksByRepo[repo.repoId].orEmpty()
+                            .firstOrNull { it.branchFullName == "refs/heads/${repo.currentBranch}" }
+                        val overviewsForRepo = branchOverviews[repo.repoId].orEmpty()
+
                         RepoCard(
                             repo = repo,
                             jobState = activeJobs[repo.repoId] ?: RepoJobState.Idle,
                             incomingInfo = incomingUpdates[repo.repoId],
                             latestCommit = latestCommits[repo.repoId],
+                            currentBranchLink = currentLink,
                             branchCount = branchCounts[repo.repoId] ?: 1,
-                            branchOverviews = branchOverviews[repo.repoId].orEmpty(),
+                            branchOverviews = overviewsForRepo,
                             onClick = { onRepoClick(repo) },
                             onOpenBranch = { branchRef -> onOpenBranch(repo, branchRef) },
                             onOpenBranchesTab = { onOpenBranchesTab(repo) },
                             onPull = { onPull(repo) },
                             onFetch = { onFetch(repo) },
-                            onOpenSafSync = { onOpenSafSync(repo) },
                             onRelinkFolder = { onRelinkFolder(repo) },
                             onViewLogs = { onViewLogs(repo) },
                             onDelete = { pendingDelete = repo },
                             onFixAuth = { onFixAuth(repo) },
                         )
                     }
+
+                    if (otherBranchEntries.isNotEmpty()) {
+                        item(key = "section_other_branches") {
+                            ReposSectionHeader(
+                                title = "Other branch folders",
+                                count = otherBranchEntries.size,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
+                        items(
+                            items = otherBranchEntries,
+                            key = { (repo, link) -> "branch_folder_${repo.repoId}_${link.branchFullName}" },
+                        ) { (repo, link) ->
+                            val key = "${repo.repoId}:${link.branchFullName}"
+                            val matchingOverview = branchOverviews[repo.repoId].orEmpty()
+                                .firstOrNull { it.branch.fullName == link.branchFullName }
+                            BranchFolderCard(
+                                repo = repo,
+                                link = link,
+                                branchOverview = matchingOverview,
+                                isSyncing = syncingBranchKey == key,
+                                anyBranchSyncing = syncingBranchKey != null,
+                                progress = if (syncingBranchKey == key) syncingBranchProgress else null,
+                                onSyncNow = { onSyncBranchMirror(repo, link) },
+                                onOpenHistory = { onOpenBranch(repo, link.branchFullName) },
+                                onUnlink = { onUnlinkBranchMirror(link) },
+                            )
+                        }
+                    }
+
                     if (filtered.isEmpty()) {
                         item {
                             Text(
@@ -398,60 +482,32 @@ fun RepositoriesScreen(
 }
 
 @Composable
-private fun RepoSummaryBanner(
-    totalRepos: Int,
-    mirroredCount: Int,
-    pendingChanges: Int,
-    updatesReady: Int,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        StatChip(label = "Repos", value = totalRepos.toString(), modifier = Modifier.weight(1f))
-        StatChip(label = "Mirrored", value = mirroredCount.toString(), modifier = Modifier.weight(1f))
-        StatChip(
-            label = "Modified",
-            value = pendingChanges.toString(),
-            highlight = pendingChanges > 0,
-            modifier = Modifier.weight(1f),
-        )
-        StatChip(
-            label = "Behind",
-            value = updatesReady.toString(),
-            highlight = updatesReady > 0,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun StatChip(
-    label: String,
-    value: String,
-    highlight: Boolean = false,
+private fun ReposSectionHeader(
+    title: String,
+    count: Int,
     modifier: Modifier = Modifier,
 ) {
-    val bg = if (highlight) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else MaterialTheme.colorScheme.surfaceContainerLow
-    val fg = if (highlight) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-    Column(
+    Row(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(bg)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = value,
-            style = MaterialTheme.typography.titleLarge,
-            color = fg,
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = fg.copy(alpha = 0.72f),
-            maxLines = 1,
+            text = count.toString(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .padding(horizontal = 6.dp, vertical = 1.dp),
         )
     }
 }
@@ -462,6 +518,7 @@ private fun RepoCard(
     jobState: RepoJobState,
     incomingInfo: IncomingUpdatesInfo?,
     latestCommit: CommitItem?,
+    currentBranchLink: BranchMirrorLink?,
     branchCount: Int,
     branchOverviews: List<BranchOverviewItem>,
     onClick: () -> Unit,
@@ -469,7 +526,6 @@ private fun RepoCard(
     onOpenBranchesTab: () -> Unit,
     onPull: () -> Unit,
     onFetch: () -> Unit,
-    onOpenSafSync: () -> Unit,
     onRelinkFolder: () -> Unit,
     onViewLogs: () -> Unit,
     onDelete: () -> Unit,
@@ -594,23 +650,26 @@ private fun RepoCard(
 
                     val subtitle = buildString {
                         append("Updated ${TimeFormatter.timestampWithGap(repo.lastFetchedEpochMs)}")
+                        if (currentBranchLink != null) {
+                            append(" · ${currentBranchLink.filesCount} files")
+                        }
                         if (repo.changedFilesCount > 0) {
-                            append(" · ${repo.changedFilesCount} changed")
+                            append(" · ${repo.changedFilesCount} modified")
                         }
                     }
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF) {
+                    if (currentBranchLink != null || repo.safAccessLost) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (repo.safAccessLost) extra.conflictBg else MaterialTheme.colorScheme.surfaceContainer)
@@ -619,13 +678,14 @@ private fun RepoCard(
                             Icon(
                                 imageVector = if (repo.safAccessLost) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
                                 contentDescription = null,
-                                tint = if (repo.safAccessLost) extra.conflictAccent else MaterialTheme.colorScheme.primary,
+                                tint = if (repo.safAccessLost) extra.conflictAccent else extra.successAccent,
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
-                                text = if (repo.safAccessLost) "Folder access lost — tap menu to re-link"
-                                else repo.safDisplayName ?: "Mirrored folder",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = if (repo.safAccessLost) "Folder access lost — tap Change above"
+                                else currentBranchLink?.displayPath.orEmpty(),
+                                fontFamily = if (!repo.safAccessLost) JetBrainsMonoFontFamily else null,
+                                fontSize = 11.sp,
                                 color = if (repo.safAccessLost) extra.conflictAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -730,22 +790,12 @@ private fun RepoCard(
                                 onFetch()
                             },
                         )
-                        if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safAccessLost) {
-                            DropdownMenuItem(
-                                text = { Text("Sync & preview conflicts") },
-                                leadingIcon = { Icon(Icons.Rounded.Folder, null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onOpenSafSync()
-                                },
-                            )
-                        }
                         DropdownMenuItem(
-                            text = { Text(if (repo.safTreeUri == null) "Link mirror folder" else "Re-link mirror folder") },
-                            leadingIcon = { Icon(Icons.Rounded.Link, null) },
+                            text = { Text("Manage branches") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, null) },
                             onClick = {
                                 menuExpanded = false
-                                onRelinkFolder()
+                                onOpenBranchesTab()
                             },
                         )
                         DropdownMenuItem(
@@ -803,27 +853,11 @@ private fun RepoCard(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "Branches (${branchOverviews.size})",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "Manage & export →",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(onClick = onOpenBranchesTab)
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                        )
-                    }
+                    Text(
+                        text = "Branches (${branchOverviews.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     branchOverviews.take(6).forEach { bItem ->
                         val b = bItem.branch
                         Row(
@@ -914,7 +948,7 @@ private fun RepoCard(
                     }
                     if (branchOverviews.size > 6) {
                         Text(
-                            text = "+${branchOverviews.size - 6} more branches — tap Manage & export",
+                            text = "+${branchOverviews.size - 6} more — open menu → Manage branches",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -923,46 +957,16 @@ private fun RepoCard(
             }
 
             if (latestCommit != null && !branchesExpanded && (repo.behindCount == 0 || incomingInfo == null || incomingInfo.commits.isEmpty())) {
-                val bodySnippet = latestCommit.fullMessage
-                    .removePrefix(latestCommit.shortMessage)
-                    .trim()
-                    .lineSequence()
-                    .firstOrNull { it.isNotBlank() }
-                    .orEmpty()
-                Column(
+                Text(
+                    text = "${latestCommit.shortMessage} · ${latestCommit.authorName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.7f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = latestCommit.shortMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (bodySnippet.isNotBlank()) {
-                        Text(
-                            text = bodySnippet,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        text = "${repo.currentBranch} · ${latestCommit.authorName} · ${TimeFormatter.timestampWithGap(latestCommit.commitTimeEpochMs)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                        .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                )
             }
 
             if (repo.behindCount > 0 && incomingInfo != null && incomingInfo.commits.isNotEmpty()) {

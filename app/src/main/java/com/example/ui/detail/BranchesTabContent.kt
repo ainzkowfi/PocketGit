@@ -71,6 +71,7 @@ fun BranchesTabContent(
     mirrorLinks: Map<String, BranchMirrorLink>,
     loading: Boolean,
     fetchingBranches: Boolean,
+    repoDisplayName: String,
     mirrorFolderName: String?,
     hasLinkedMirror: Boolean,
     exportingBranchFullName: String?,
@@ -178,32 +179,35 @@ fun BranchesTabContent(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = if (hasLinkedMirror) {
-                                    "Parent folder: ${mirrorFolderName ?: "Selected folder"}"
+                                    "${mirrorFolderName ?: "PocketGit"} / $repoDisplayName / <branch>"
                                 } else {
-                                    "No parent folder picked yet"
+                                    "Pick your PocketGit working directory"
                                 },
+                                fontFamily = if (hasLinkedMirror) JetBrainsMonoFontFamily else MaterialTheme.typography.labelMedium.fontFamily,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "Each branch gets its own subfolder — switching branches never overwrites another branch's files.",
+                                text = "Each branch lives in its own folder inside $repoDisplayName with all project files — switching or syncing never overwrites another branch.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        TextButton(
-                            onClick = onPickMirrorParent,
-                            modifier = Modifier.height(48.dp),
-                        ) {
-                            Text(if (hasLinkedMirror) "Change" else "Pick")
+                        if (!hasLinkedMirror) {
+                            TextButton(
+                                onClick = onPickMirrorParent,
+                                modifier = Modifier.height(48.dp),
+                            ) {
+                                Text("Set folder")
+                            }
                         }
                     }
                 }
 
-                // One-tap Sync all mirrored branch folders
-                if (mirrorLinks.isNotEmpty()) {
+                // One-tap Sync all mirrored branch folders (only when more than 1 folder exists)
+                if (mirrorLinks.size > 1) {
                     FilledTonalButton(
                         onClick = onSyncAllMirrors,
                         enabled = !anyWorkRunning,
@@ -303,9 +307,16 @@ private fun BranchOverviewCard(
 ) {
     val extra = PocketGitThemeTokens.extraColors
     val b = item.branch
-    val isUpToDate = mirrorLink != null &&
-        mirrorLink.lastSyncedCommitSha == b.headSha &&
-        item.behindCount == 0
+    val targetSha = when {
+        b.isRemote -> b.headSha
+        item.aheadCount > 0 -> b.headSha
+        !item.remoteHeadSha.isNullOrBlank() -> item.remoteHeadSha
+        else -> b.headSha
+    }
+    val isUpToDate = mirrorLink != null && (
+        mirrorLink.lastSyncedCommitSha == targetSha ||
+            (item.behindCount == 0 && mirrorLink.lastSyncedCommitSha == b.headSha)
+        )
     val needsMirrorUpdate = mirrorLink != null && !isUpToDate
 
     Surface(
@@ -567,7 +578,7 @@ private fun BranchOverviewCard(
                         if (isWorking) CircularWavyBadge(size = 14.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text(if (isWorking) "Updating…" else "Fetch & Update", fontSize = 12.sp, maxLines = 1)
+                        Text(if (isWorking) "Updating…" else "Update folder", fontSize = 12.sp, maxLines = 1)
                     }
                 } else {
                     FilledTonalButton(
@@ -582,17 +593,23 @@ private fun BranchOverviewCard(
                             CircularWavyBadge(size = 14.dp)
                         } else {
                             Icon(
-                                imageVector = if (mirrorLink == null) Icons.Rounded.CreateNewFolder else Icons.Rounded.Sync,
+                                imageVector = when {
+                                    mirrorLink == null -> Icons.Rounded.CreateNewFolder
+                                    isUpToDate -> Icons.Rounded.CheckCircle
+                                    else -> Icons.Rounded.Sync
+                                },
                                 contentDescription = null,
+                                tint = if (isUpToDate) extra.successAccent else MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = when {
-                                isWorking -> "Syncing…"
-                                mirrorLink == null -> "Mirror folder"
-                                else -> "Re-sync"
+                                isWorking -> "Checking…"
+                                mirrorLink == null -> "Add folder"
+                                isUpToDate -> "Up to date"
+                                else -> "Update folder"
                             },
                             fontSize = 12.sp,
                             maxLines = 1,

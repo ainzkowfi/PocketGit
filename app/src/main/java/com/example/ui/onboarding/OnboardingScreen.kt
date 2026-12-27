@@ -2,7 +2,9 @@ package com.example.ui.onboarding
 
 import android.Manifest
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.Key
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -88,11 +92,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.core.security.SavedCredential
 import com.example.data.remote.RemoteHostApiClient
+import com.example.data.sync.BranchMirrorStore
+import com.example.data.sync.SafSyncEngineImpl
 import com.example.data.update.AppUpdateManager
 import com.example.domain.model.GitResult
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -105,6 +112,8 @@ fun OnboardingScreen(
     vault: CredentialVault,
     apiClient: RemoteHostApiClient,
     updateManager: AppUpdateManager,
+    branchMirrorStore: BranchMirrorStore,
+    safSyncEngine: SafSyncEngineImpl,
     onFinish: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -112,7 +121,7 @@ fun OnboardingScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    var step by remember { mutableIntStateOf(0) } // 0=Welcome, 1=Permissions, 2=Connect PAT
+    var step by remember { mutableIntStateOf(0) } // 0=Welcome, 1=Permissions, 2=Working Directory, 3=Connect PAT
 
     fun checkNotificationGranted(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -167,7 +176,7 @@ fun OnboardingScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    repeat(3) { idx ->
+                    repeat(4) { idx ->
                         val active = idx == step
                         val done = idx < step
                         Box(
@@ -220,18 +229,15 @@ fun OnboardingScreen(
                             context.startActivity(updateManager.openInstallUnknownAppsSettings())
                         },
                     )
-                    2 -> ConnectPatStep(
+                    2 -> WorkingDirectoryStep(
+                        branchMirrorStore = branchMirrorStore,
+                        safSyncEngine = safSyncEngine,
+                    )
+                    3 -> ConnectPatStep(
                         savedCredentials = savedCredentials,
                         vault = vault,
                         apiClient = apiClient,
-                        onSavedToken = { saved ->
-                            // Optional: auto-associate newly added GitHub token for private repo update checks if none set
-                            if (saved.providerType == RemoteProviderType.GITHUB) {
-                                scope.launch {
-                                    // Kept safe; user can switch Public vs PAT anytime in Settings
-                                }
-                            }
-                        },
+                        onSavedToken = { },
                     )
                 }
             }
@@ -261,24 +267,25 @@ fun OnboardingScreen(
                 }
                 Button(
                     onClick = {
-                        if (step < 2) step += 1 else onFinish()
+                        if (step < 3) step += 1 else onFinish()
                     },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(52.dp)
-                        .testTag(if (step < 2) "onboarding_next_button" else "onboarding_finish_button"),
+                        .testTag(if (step < 3) "onboarding_next_button" else "onboarding_finish_button"),
                 ) {
                     Text(
                         text = when (step) {
                             0 -> "Get Started"
                             1 -> "Continue"
+                            2 -> "Continue"
                             else -> if (savedCredentials.isNotEmpty()) "Finish Setup" else "Continue without PAT"
                         },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Icon(
-                        if (step < 2) Icons.AutoMirrored.Rounded.ArrowForward else Icons.Rounded.CheckCircle,
+                        if (step < 3) Icons.AutoMirrored.Rounded.ArrowForward else Icons.Rounded.CheckCircle,
                         null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -514,6 +521,267 @@ private fun PermissionRowCard(
                         .testTag(testTag),
                 ) {
                     Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkingDirectoryStep(
+    branchMirrorStore: BranchMirrorStore,
+    safSyncEngine: SafSyncEngineImpl,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val extra = PocketGitThemeTokens.extraColors
+    val workspaceRoot by branchMirrorStore.workspaceRoot.collectAsStateWithLifecycle()
+
+    var folderName by remember(workspaceRoot?.rootFolderName) {
+        mutableStateOf(workspaceRoot?.rootFolderName?.ifBlank { "PocketGit" } ?: "PocketGit")
+    }
+    var createSubfolder by remember { mutableStateOf(true) }
+    var working by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+
+    val previewRootName = remember(folderName, createSubfolder, workspaceRoot?.displayName) {
+        if (createSubfolder) {
+            safSyncEngine.sanitizeFolderName(folderName) ?: "PocketGit"
+        } else {
+            workspaceRoot?.displayName ?: "SelectedFolder"
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        } catch (_: Exception) {
+        }
+        scope.launch {
+            working = true
+            statusMsg = null
+            val pickedName = safSyncEngine.resolveTreeDisplayName(uri)
+            if (createSubfolder) {
+                val cleanName = safSyncEngine.sanitizeFolderName(folderName)
+                if (cleanName == null) {
+                    statusMsg = "Enter a valid folder name (avoid slashes, dots, or .git)."
+                    statusIsError = true
+                    working = false
+                    return@launch
+                }
+                if (safSyncEngine.matchesFolderName(uri, cleanName)) {
+                    branchMirrorStore.setWorkspaceRoot(
+                        treeUri = uri.toString(),
+                        displayName = pickedName,
+                        rootFolderName = "",
+                    )
+                    statusMsg = "Using selected folder: $pickedName"
+                    statusIsError = false
+                } else {
+                    when (val res = safSyncEngine.ensureNestedDirDocId(uri, listOf(cleanName))) {
+                        is GitResult.Success -> {
+                            branchMirrorStore.setWorkspaceRoot(
+                                treeUri = uri.toString(),
+                                displayName = pickedName,
+                                rootFolderName = cleanName,
+                            )
+                            statusMsg = "Ready: ${res.data.second}"
+                            statusIsError = false
+                        }
+                        is GitResult.Failure -> {
+                            statusMsg = res.error.message
+                            statusIsError = true
+                        }
+                    }
+                }
+            } else {
+                branchMirrorStore.setWorkspaceRoot(
+                    treeUri = uri.toString(),
+                    displayName = pickedName,
+                    rootFolderName = "",
+                )
+                statusMsg = "Ready: $pickedName"
+                statusIsError = false
+            }
+            working = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "Create your working directory",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "Choose one location on your phone. PocketGit will keep every repository and branch neatly separated inside its own folder.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "Folder layout",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "$previewRootName /\n  ├── myProject / main / (full files)\n  └── myProject / dev  / (full files)",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(20.dp)),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Checkbox(
+                        checked = createSubfolder,
+                        onCheckedChange = {
+                            createSubfolder = it
+                            statusMsg = null
+                        },
+                        modifier = Modifier.testTag("onboarding_create_subfolder_checkbox"),
+                    )
+                    Text(
+                        text = "Create this folder automatically inside the location I pick",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                if (createSubfolder) {
+                    OutlinedTextField(
+                        value = folderName,
+                        onValueChange = {
+                            folderName = it
+                            statusMsg = null
+                        },
+                        label = { Text("Working directory name") },
+                        placeholder = { Text("PocketGit") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("onboarding_workspace_name_input"),
+                    )
+                }
+
+                if (statusMsg != null) {
+                    Text(
+                        text = statusMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (statusIsError) MaterialTheme.colorScheme.error else extra.successAccent,
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        if (createSubfolder && safSyncEngine.sanitizeFolderName(folderName) == null) {
+                            statusMsg = "Enter a valid folder name (avoid slashes, dots, or .git)."
+                            statusIsError = true
+                            return@Button
+                        }
+                        picker.launch(null)
+                    },
+                    enabled = !working,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("onboarding_pick_workspace_button"),
+                ) {
+                    if (working) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = if (createSubfolder) Icons.Rounded.CreateNewFolder else Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            when {
+                                workspaceRoot != null -> "Change working directory"
+                                createSubfolder -> "Pick location & create folder"
+                                else -> "Pick working directory"
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        workspaceRoot?.let { root ->
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, extra.successAccent.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = extra.successAccent,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Working directory configured",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = root.effectiveDisplayPath,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

@@ -233,12 +233,17 @@ fun RepoDetailScreen(
     }
     val canFilterUnique = baseBranchRef != null && baseBranchRef != historyBranchRef
     val allMirrorLinks by branchMirrorStore.allLinks.collectAsStateWithLifecycle()
+    val workspaceRoot by branchMirrorStore.workspaceRoot.collectAsStateWithLifecycle()
     val repoMirrorLinks = remember(allMirrorLinks, repo.repoId) {
         allMirrorLinks
             .filter { it.repoId == repo.repoId }
             .associateBy { it.branchFullName }
     }
-    val hasValidMirrorParent = !repo.safTreeUri.isNullOrBlank() && !repo.safAccessLost
+    val effectiveWorkspaceUri = workspaceRoot?.treeUri?.takeIf { it.isNotBlank() }
+        ?: repo.safTreeUri?.takeIf { !repo.safAccessLost && it.isNotBlank() }
+    val effectiveWorkspaceName = workspaceRoot?.effectiveDisplayPath?.takeIf { it.isNotBlank() }
+        ?: repo.safDisplayName?.takeIf { !repo.safAccessLost && it.isNotBlank() }
+    val hasValidMirrorParent = !effectiveWorkspaceUri.isNullOrBlank()
 
     suspend fun resolveCredential(): Pair<RemoteProviderType?, String?> {
         val meta = repo.authKeyId?.let { credentialVault.getCredentialById(it) }
@@ -309,12 +314,13 @@ fun RepoDetailScreen(
         if (targets.isEmpty() || syncingAllMirrors || exportingBranchFullName != null) return
         scope.launch {
             syncingAllMirrors = true
-            var okCount = 0
+            var updatedCount = 0
+            var unchangedCount = 0
             var failCount = 0
             targets.forEachIndexed { idx, link ->
                 exportingBranchFullName = link.branchFullName
-                exportProgress = GitProgress("Syncing ${idx + 1}/${targets.size}: ${link.branchShortName}…")
-                val parentUri = Uri.parse(link.parentTreeUri)
+                exportProgress = GitProgress("Checking ${idx + 1}/${targets.size}: ${link.branchShortName}…")
+                val parentUri = Uri.parse(effectiveWorkspaceUri ?: link.parentTreeUri)
                 val fetchRes = if (repo.remoteUrl.isNotBlank()) {
                     gitRepo.fetchSingleBranch(
                         repoId = repo.repoId,
@@ -332,8 +338,10 @@ fun RepoDetailScreen(
                     .removePrefix("refs/remotes/origin/")
                     .removePrefix("refs/heads/")
                 val isRemoteLink = link.branchFullName.startsWith("refs/remotes/")
+                val localAheadCount = branchOverviews.firstOrNull { it.branch.fullName == link.branchFullName }?.aheadCount ?: 0
                 val exportRef = when {
                     isRemoteLink -> link.branchFullName
+                    localAheadCount > 0 -> link.branchFullName
                     remoteSha.isNotBlank() -> "refs/remotes/origin/$remoteBranchShort"
                     else -> link.branchFullName
                 }
@@ -343,20 +351,26 @@ fun RepoDetailScreen(
                         branchFullName = exportRef,
                         branchShortName = link.branchShortName,
                         parentTreeUri = parentUri,
+                        repoFolderName = repo.displayName,
+                        workspaceSubfolderName = workspaceRoot?.rootFolderName,
+                        skipIfCommitShaEquals = link.lastSyncedCommitSha,
+                        existingFilesCount = link.filesCount,
                         onProgress = { exportProgress = it },
                     )
                 ) {
                     is GitResult.Success -> {
                         branchMirrorStore.upsert(
                             link.copy(
+                                parentTreeUri = parentUri.toString(),
                                 subfolderName = res.data.subfolderName,
                                 displayPath = res.data.folderDisplayPath,
                                 lastSyncedCommitSha = res.data.syncedCommitSha,
                                 lastSyncedEpochMs = System.currentTimeMillis(),
                                 filesCount = res.data.filesExported,
+                                repoFolderName = res.data.repoFolderName,
                             ),
                         )
-                        okCount++
+                        if (res.data.skippedUnchanged) unchangedCount++ else updatedCount++
                     }
                     is GitResult.Failure -> {
                         failCount++
@@ -370,17 +384,31 @@ fun RepoDetailScreen(
             exportProgress = null
             syncingAllMirrors = false
             refreshStatusAndBranches()
-            onNotify(
-                if (failCount == 0) "Synced all $okCount mirrored branch folder(s)"
-                else "Synced $okCount folder(s), $failCount failed",
-            )
+            val summary = buildString {
+                if (updatedCount > 0) append("Updated $updatedCount folder(s)")
+                if (unchangedCount > 0) {
+                    if (isNotEmpty()) append(" · ")
+                    append("$unchangedCount already up to date")
+                }
+                if (failCount > 0) {
+                    if (isNotEmpty()) append(" · ")
+                    append("$failCount failed")
+                }
+                if (isEmpty()) append("Nothing to sync")
+            }
+            onNotify(summary)
         }
     }
 
-    fun runFetchAndMirrorBranch(item: BranchOverviewItem, parentTreeUri: Uri) {
+    fun runFetchAndMirrorBranch(
+        item: BranchOverviewItem,
+        parentTreeUri: Uri,
+        workspaceSubfolderOverride: String? = workspaceRoot?.rootFolderName,
+    ) {
         scope.launch {
+            val existingLink = repoMirrorLinks[item.branch.fullName]
             exportingBranchFullName = item.branch.fullName
-            exportProgress = GitProgress("Fetching ${item.branch.shortName}…")
+            exportProgress = GitProgress("Checking ${item.branch.shortName}…")
 
             // Step 1: targeted single-branch fetch (never switches HEAD, works on shallow clones too)
             val fetchRes = if (repo.remoteUrl.isNotBlank()) {
@@ -403,19 +431,24 @@ fun RepoDetailScreen(
                 .removePrefix("refs/heads/")
             val exportRef = when {
                 item.branch.isRemote -> item.branch.fullName
+                item.aheadCount > 0 -> item.branch.fullName
                 remoteSha.isNotBlank() -> "refs/remotes/origin/$remoteBranchShort"
                 else -> item.branch.fullName
             }
-            val fetchNote = if (fetchRes is GitResult.Failure) " (offline — used local copy)" else ""
+            val fetchNote = if (fetchRes is GitResult.Failure) " (offline — checked local copy)" else ""
 
-            // Step 2: export directly into <parent>/<branch-name>/ through persisted parentTreeUri
-            exportProgress = GitProgress("Mirroring ${item.branch.shortName}…")
+            // Step 2: export into <Workspace>/<repoName>/<branchName>/ (skips rewriting files if SHA is unchanged & folder exists)
+            exportProgress = GitProgress("Syncing ${item.branch.shortName}…")
             when (
                 val res = safSyncEngine.exportBranchTreeToSaf(
                     repoDir = repoDir,
                     branchFullName = exportRef,
                     branchShortName = item.branch.shortName,
                     parentTreeUri = parentTreeUri,
+                    repoFolderName = repo.displayName,
+                    workspaceSubfolderName = workspaceSubfolderOverride,
+                    skipIfCommitShaEquals = existingLink?.lastSyncedCommitSha,
+                    existingFilesCount = existingLink?.filesCount ?: 0,
                     onProgress = { exportProgress = it },
                 )
             ) {
@@ -431,10 +464,16 @@ fun RepoDetailScreen(
                             lastSyncedCommitSha = res.data.syncedCommitSha,
                             lastSyncedEpochMs = System.currentTimeMillis(),
                             filesCount = res.data.filesExported,
+                            repoFolderName = res.data.repoFolderName,
                         ),
                     )
                     refreshStatusAndBranches()
-                    onNotify("Mirrored ${res.data.filesExported} files to ${res.data.folderDisplayPath}$fetchNote")
+                    val msg = if (res.data.skippedUnchanged) {
+                        "${item.branch.shortName} is already up to date (${res.data.folderDisplayPath})$fetchNote"
+                    } else {
+                        "Updated ${res.data.filesExported} files in ${res.data.folderDisplayPath}$fetchNote"
+                    }
+                    onNotify(msg)
                 }
                 is GitResult.Failure -> {
                     if (res.error.isSafError) {
@@ -460,17 +499,38 @@ fun RepoDetailScreen(
             } catch (_: Exception) {
             }
             val display = safSyncEngine.resolveTreeDisplayName(uri)
-            onUpdateRepoMeta(
-                repo.copy(
-                    safTreeUri = uri.toString(),
-                    safDisplayName = display,
-                    safAccessLost = false,
-                ),
-            )
-            if (pending != null) {
-                runFetchAndMirrorBranch(pending, uri)
-            } else {
-                onNotify("Selected mirror parent folder: $display")
+            val subfolder = workspaceRoot?.rootFolderName?.ifBlank { "PocketGit" } ?: "PocketGit"
+            scope.launch {
+                val alreadyNamed = safSyncEngine.matchesFolderName(uri, subfolder)
+                val targetSubfolder = if (alreadyNamed) "" else subfolder
+                val readyPath = if (alreadyNamed) {
+                    GitResult.Success("" to display)
+                } else {
+                    safSyncEngine.ensureNestedDirDocId(uri, listOf(subfolder))
+                }
+                if (readyPath is GitResult.Success) {
+                    branchMirrorStore.setWorkspaceRoot(
+                        treeUri = uri.toString(),
+                        displayName = display,
+                        rootFolderName = targetSubfolder,
+                    )
+                    if (repo.safTreeUri.isNullOrBlank() || repo.safAccessLost) {
+                        onUpdateRepoMeta(
+                            repo.copy(
+                                safTreeUri = uri.toString(),
+                                safDisplayName = display,
+                                safAccessLost = false,
+                            ),
+                        )
+                    }
+                    if (pending != null) {
+                        runFetchAndMirrorBranch(pending, uri, workspaceSubfolderOverride = targetSubfolder)
+                    } else {
+                        onNotify("Working directory ready: ${readyPath.data.second}")
+                    }
+                } else if (readyPath is GitResult.Failure) {
+                    onNotify(readyPath.error.message)
+                }
             }
         }
     }
@@ -1084,7 +1144,8 @@ fun RepoDetailScreen(
                     mirrorLinks = repoMirrorLinks,
                     loading = loadingBranchOverviews,
                     fetchingBranches = fetchingBranches,
-                    mirrorFolderName = repo.safDisplayName,
+                    repoDisplayName = repo.displayName,
+                    mirrorFolderName = effectiveWorkspaceName,
                     hasLinkedMirror = hasValidMirrorParent,
                     exportingBranchFullName = exportingBranchFullName,
                     syncingAllMirrors = syncingAllMirrors,
@@ -1145,9 +1206,8 @@ fun RepoDetailScreen(
                         }
                     },
                     onFetchAndMirrorBranch = { item ->
-                        val existingLinkUri = repoMirrorLinks[item.branch.fullName]?.parentTreeUri
-                        val parentUriStr = existingLinkUri?.takeIf { it.isNotBlank() }
-                            ?: repo.safTreeUri?.takeIf { hasValidMirrorParent && it.isNotBlank() }
+                        val parentUriStr = effectiveWorkspaceUri
+                            ?: repoMirrorLinks[item.branch.fullName]?.parentTreeUri?.takeIf { it.isNotBlank() }
                         if (!parentUriStr.isNullOrBlank()) {
                             runFetchAndMirrorBranch(item, Uri.parse(parentUriStr))
                         } else {
@@ -1949,20 +2009,6 @@ private fun ChangesTabContent(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Discard all", fontSize = 12.sp)
                         }
-                    }
-                }
-            }
-
-            if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safAccessLost) {
-                item {
-                    FilledTonalButton(
-                        onClick = onScanSafConflicts,
-                        modifier = Modifier.fillMaxWidth().testTag("scan_saf_conflicts_button"),
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Icon(Icons.Rounded.CompareArrows, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Sync & Preview Folder Conflicts")
                     }
                 }
             }

@@ -54,6 +54,19 @@ class SafSyncEngineImpl(
         }
     }
 
+    /**
+     * Returns true if the SAF tree URI already points to a directory named [targetFolderName]
+     * (case-insensitive), so we use it directly instead of creating a duplicate nested folder.
+     */
+    fun matchesFolderName(treeUri: Uri, targetFolderName: String): Boolean {
+        val cleanTarget = sanitizeFolderName(targetFolderName) ?: return false
+        val leafName = resolveTreeDisplayName(treeUri)
+            .substringAfterLast('/')
+            .substringAfterLast(':')
+            .trim()
+        return leafName.equals(cleanTarget, ignoreCase = true)
+    }
+
     fun hasPersistedWriteAccess(treeUriString: String?): Boolean {
         if (treeUriString.isNullOrBlank()) return false
         return try {
@@ -142,64 +155,84 @@ class SafSyncEngineImpl(
     }
 
     /**
-     * Ensures a child directory exists under [parentTreeUri] and returns `(childDocId, displayPath)`.
-     * Always operates strictly through [parentTreeUri] (where Android's persistable grant lives)
-     * rather than constructing a new unpermitted child tree URI.
+     * Ensures nested directories exist under [parentTreeUri] (e.g., `["myProject", "main"]`)
+     * and returns `(leafDocId, displayPath)`. Always operates strictly through [parentTreeUri]
+     * so Android's persistable URI grant works reliably on all API levels.
      */
-    suspend fun ensureChildDirDocId(
+    suspend fun ensureNestedDirDocId(
         parentTreeUri: Uri,
-        rawFolderName: String,
+        rawSegments: List<String>,
     ): GitResult<Pair<String, String>> = withContext(Dispatchers.IO) {
-        val folderName = sanitizeFolderName(rawFolderName)
-            ?: return@withContext GitResult.Failure(
-                GitError.SafPermissionLost("Invalid branch folder name: \"$rawFolderName\"."),
-            )
+        val segments = rawSegments.mapNotNull { seg ->
+            sanitizeFolderName(seg.replace('/', '-'))?.takeIf { it.isNotBlank() }
+        }
+        if (segments.isEmpty()) {
+            return@withContext GitResult.Failure(GitError.SafPermissionLost("Invalid folder path."))
+        }
         try {
-            val parentDocId = DocumentsContract.getTreeDocumentId(parentTreeUri)
-            val parentName = resolveTreeDisplayName(parentTreeUri)
-            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, parentDocId)
+            var currentDocId = DocumentsContract.getTreeDocumentId(parentTreeUri)
+            val pathParts = mutableListOf(resolveTreeDisplayName(parentTreeUri))
 
-            val existingChild = queryChildren(parentTreeUri, parentDocId).values
-                .firstOrNull { it.isDirectory && it.name.equals(folderName, ignoreCase = true) }
+            for (folderName in segments) {
+                val existingChild = queryChildren(parentTreeUri, currentDocId).values
+                    .firstOrNull { it.isDirectory && it.name.equals(folderName, ignoreCase = true) }
 
-            val childDocId = if (existingChild != null) {
-                existingChild.documentId
-            } else {
-                val createdUri = DocumentsContract.createDocument(
-                    resolver,
-                    parentDocUri,
-                    DocumentsContract.Document.MIME_TYPE_DIR,
-                    folderName,
-                ) ?: return@withContext GitResult.Failure(
-                    GitError.SafPermissionLost("Android couldn't create \"$folderName\" inside $parentName. Try picking a regular folder in Downloads or Documents."),
-                )
-                DocumentsContract.getDocumentId(createdUri)
+                currentDocId = if (existingChild != null) {
+                    existingChild.documentId
+                } else {
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, currentDocId)
+                    val createdUri = DocumentsContract.createDocument(
+                        resolver,
+                        parentDocUri,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        folderName,
+                    ) ?: return@withContext GitResult.Failure(
+                        GitError.SafPermissionLost(
+                            "Android couldn't create \"$folderName\" inside ${pathParts.joinToString(" / ")}. Try picking a regular folder in Downloads or Documents.",
+                        ),
+                    )
+                    DocumentsContract.getDocumentId(createdUri)
+                }
+                pathParts.add(folderName)
             }
-            GitResult.Success(childDocId to "$parentName / $folderName")
+            GitResult.Success(currentDocId to pathParts.joinToString(" / "))
         } catch (se: SecurityException) {
-            GitResult.Failure(GitError.SafPermissionLost("Folder write permission expired. Tap Change to re-pick your parent folder."))
+            GitResult.Failure(GitError.SafPermissionLost("Working directory write permission expired. Tap Change to re-pick your folder."))
         } catch (t: Throwable) {
             GitResult.Failure(
-                GitError.SafPermissionLost("Couldn't access \"$folderName\": ${t.message ?: "check folder permissions."}"),
+                GitError.SafPermissionLost("Couldn't access folder: ${t.message ?: "check folder permissions."}"),
             )
         }
     }
 
     /**
      * Exports (or updates) the tracked files of a specific Git branch straight from its commit tree
-     * into `<parentTreeUri>/<sanitized-branch-name>/` strictly through [parentTreeUri] so Android's
-     * persisted URI grant works reliably on all API levels.
+     * into `<workspaceTreeUri>/<repoFolder>/<branchFolder>/` strictly through [parentTreeUri].
+     * When [skipIfCommitShaEquals] matches the target commit SHA and the branch folder is non-empty,
+     * skips rewriting files and returns `skippedUnchanged = true`.
      */
     suspend fun exportBranchTreeToSaf(
         repoDir: File,
         branchFullName: String,
         branchShortName: String,
         parentTreeUri: Uri,
+        repoFolderName: String? = null,
+        workspaceSubfolderName: String? = null,
+        skipIfCommitShaEquals: String? = null,
+        existingFilesCount: Int = 0,
         isActive: () -> Boolean = { true },
         onProgress: (GitProgress) -> Unit = {},
     ): GitResult<BranchExportResult> = withContext(Dispatchers.IO) {
-        val folderName = sanitizeFolderName(branchShortName.replace('/', '-')) ?: "branch"
-        val dirResult = ensureChildDirDocId(parentTreeUri, folderName)
+        val cleanWorkspaceFolder = workspaceSubfolderName
+            ?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?.takeIf { it.isNotBlank() }
+        val cleanRepoFolder = repoFolderName
+            ?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?.takeIf { it.isNotBlank() }
+        val branchFolderName = sanitizeFolderName(branchShortName.replace('/', '-')) ?: "branch"
+        val segments = listOfNotNull(cleanWorkspaceFolder, cleanRepoFolder, branchFolderName)
+
+        val dirResult = ensureNestedDirDocId(parentTreeUri, segments)
         val (branchRootDocId, displayPath) = when (dirResult) {
             is GitResult.Success -> dirResult.data
             is GitResult.Failure -> return@withContext dirResult
@@ -217,6 +250,24 @@ class SafSyncEngineImpl(
 
                 RevWalk(repo).use { rw ->
                     val commit = rw.parseCommit(branchObjId)
+
+                    // Skip rewriting files when commit SHA is unchanged AND the folder still has files on disk
+                    if (!skipIfCommitShaEquals.isNullOrBlank() && skipIfCommitShaEquals == commit.name) {
+                        val rootChildren = queryChildren(parentTreeUri, branchRootDocId)
+                        if (rootChildren.isNotEmpty()) {
+                            return@withContext GitResult.Success(
+                                BranchExportResult(
+                                    folderDisplayPath = displayPath,
+                                    filesExported = existingFilesCount.coerceAtLeast(rootChildren.size),
+                                    subfolderName = branchFolderName,
+                                    syncedCommitSha = commit.name,
+                                    repoFolderName = cleanRepoFolder.orEmpty(),
+                                    skippedUnchanged = true,
+                                ),
+                            )
+                        }
+                    }
+
                     val entries = mutableListOf<Pair<String, org.eclipse.jgit.lib.ObjectId>>()
                     TreeWalk(repo).use { tw ->
                         tw.addTree(commit.tree)
@@ -236,7 +287,7 @@ class SafSyncEngineImpl(
                         if (idx % 10 == 0 || idx == entries.lastIndex) {
                             onProgress(
                                 GitProgress(
-                                    taskTitle = "Mirroring $branchShortName",
+                                    taskTitle = "Writing $branchShortName",
                                     completed = idx + 1,
                                     total = entries.size,
                                     fraction = (idx + 1).toFloat() / total.toFloat(),
@@ -275,16 +326,18 @@ class SafSyncEngineImpl(
                         BranchExportResult(
                             folderDisplayPath = displayPath,
                             filesExported = exported,
-                            subfolderName = folderName,
+                            subfolderName = branchFolderName,
                             syncedCommitSha = commit.name,
+                            repoFolderName = cleanRepoFolder.orEmpty(),
+                            skippedUnchanged = false,
                         ),
                     )
                 }
             }
         } catch (se: SecurityException) {
-            GitResult.Failure(GitError.SafPermissionLost("Folder access was revoked. Tap Change to re-pick your parent folder."))
+            GitResult.Failure(GitError.SafPermissionLost("Working directory access was revoked. Tap Change to re-pick your folder."))
         } catch (t: Throwable) {
-            GitResult.Failure(GitError.Unknown(SecurityUtils.scrubTokens(t.message ?: "Branch mirror failed.")))
+            GitResult.Failure(GitError.Unknown(SecurityUtils.scrubTokens(t.message ?: "Branch folder sync failed.")))
         }
     }
 

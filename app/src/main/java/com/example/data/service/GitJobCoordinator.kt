@@ -1,12 +1,15 @@
 package com.example.data.service
 
 import android.content.Context
+import android.net.Uri
 import com.example.core.common.SecurityUtils
 import com.example.core.database.RepositoryDao
 import com.example.core.database.RepositoryEntity
 import com.example.core.database.SyncLogDao
 import com.example.core.database.SyncLogEntity
 import com.example.data.git.JGitRepositoryImpl
+import com.example.data.sync.BranchMirrorLink
+import com.example.data.sync.BranchMirrorStore
 import com.example.data.sync.SafSyncEngineImpl
 import com.example.domain.model.ConflictChoice
 import com.example.domain.model.GitError
@@ -39,6 +42,7 @@ class GitJobCoordinator(
     private val syncLogDao: SyncLogDao,
     private val gitRepo: JGitRepositoryImpl,
     private val safSyncEngine: SafSyncEngineImpl,
+    private val branchMirrorStore: BranchMirrorStore,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val handles = ConcurrentHashMap<String, Job>()
@@ -126,7 +130,23 @@ class GitJobCoordinator(
                     safSyncEngine.recordInitialBaseline(repoId, destDir)
 
                     var safNote = ""
-                    if (!safTreeUri.isNullOrBlank()) {
+                    val workspaceRoot = branchMirrorStore.getWorkspaceRoot()
+                    if (workspaceRoot != null) {
+                        val exportedCount = autoExportToWorkspace(
+                            repo = entity,
+                            branchShortName = currentBr,
+                            workspaceTreeUri = workspaceRoot.treeUri,
+                            workspaceSubfolderName = workspaceRoot.rootFolderName,
+                            forceFull = true,
+                            isActiveCheck = { isActive },
+                        )
+                        if (exportedCount != null) {
+                            repositoryDao.update(entity.copy(lastSyncedCommitSha = headSha, safAccessLost = false))
+                            safNote = " · $exportedCount files saved to working directory"
+                        } else {
+                            safNote = " (working directory export failed)"
+                        }
+                    } else if (!safTreeUri.isNullOrBlank()) {
                         updateRunning(repoId, cleanName, JobOperation.SAF_SYNC, "Mirroring to folder…", null, null)
                         val relFiles = collectAllRelativeFiles(destDir)
                         when (val exportRes = safSyncEngine.exportSpecificPaths(
@@ -230,7 +250,21 @@ class GitJobCoordinator(
                     val ab = gitRepo.getAheadBehind(File(repo.localPath))
                     var safSynced = 0
                     var safLost = repo.safAccessLost
-                    if (!outcome.hasConflicts && !outcome.upToDate && repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safTreeUri.isNullOrBlank()) {
+                    val workspaceRoot = branchMirrorStore.getWorkspaceRoot()
+                    if (!outcome.hasConflicts && workspaceRoot != null) {
+                        val exported = autoExportToWorkspace(
+                            repo = repo.copy(headCommitSha = outcome.newHeadSha),
+                            branchShortName = repo.currentBranch,
+                            workspaceTreeUri = workspaceRoot.treeUri,
+                            workspaceSubfolderName = workspaceRoot.rootFolderName,
+                            forceFull = false,
+                            isActiveCheck = { isActive },
+                        )
+                        if (exported != null) {
+                            safSynced = exported
+                            safLost = false
+                        }
+                    } else if (!outcome.hasConflicts && !outcome.upToDate && repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safTreeUri.isNullOrBlank()) {
                         updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Syncing updated files…", null, null)
                         when (val exp = safSyncEngine.exportSpecificPaths(
                             repo.repoId,
@@ -256,19 +290,22 @@ class GitJobCoordinator(
                             behindCount = ab.behind,
                             changedFilesCount = statusCount,
                             safAccessLost = safLost,
-                            lastSyncedCommitSha = if (!outcome.hasConflicts && !safLost && repo.safTreeUri != null && !outcome.upToDate) outcome.newHeadSha else repo.lastSyncedCommitSha,
+                            lastSyncedCommitSha = if (!outcome.hasConflicts && !safLost && (workspaceRoot != null || (repo.safTreeUri != null && !outcome.upToDate))) outcome.newHeadSha else repo.lastSyncedCommitSha,
                             lastFetchedEpochMs = System.currentTimeMillis(),
                         ),
                     )
                     val summary = when {
                         outcome.hasConflicts -> "${outcome.conflictedPaths.size} merge conflict(s) — open Changes to resolve"
-                        outcome.upToDate -> "Already up to date"
+                        outcome.upToDate -> {
+                            if (workspaceRoot != null && safSynced > 0) "Up to date · $safSynced files in working directory"
+                            else "Already up to date"
+                        }
                         outcome.merged -> {
-                            val filePart = if (safSynced > 0) " · $safSynced files mirrored" else ""
+                            val filePart = if (safSynced > 0) " · $safSynced files synced" else ""
                             "Merged ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
                         }
                         else -> {
-                            val filePart = if (safSynced > 0) " · $safSynced files mirrored" else ""
+                            val filePart = if (safSynced > 0) " · $safSynced files synced" else ""
                             "Pulled ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
                         }
                     }
@@ -440,6 +477,54 @@ class GitJobCoordinator(
                 durationMs = durationMs,
             ),
         )
+    }
+
+    private suspend fun autoExportToWorkspace(
+        repo: RepositoryEntity,
+        branchShortName: String,
+        workspaceTreeUri: String,
+        workspaceSubfolderName: String,
+        forceFull: Boolean,
+        isActiveCheck: () -> Boolean,
+    ): Int? {
+        val branchFullName = "refs/heads/$branchShortName"
+        val existingLink = branchMirrorStore.linksForRepo(repo.repoId)[branchFullName]
+        updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Updating working directory…", null, null)
+        return when (
+            val res = safSyncEngine.exportBranchTreeToSaf(
+                repoDir = File(repo.localPath),
+                branchFullName = branchFullName,
+                branchShortName = branchShortName,
+                parentTreeUri = Uri.parse(workspaceTreeUri),
+                repoFolderName = repo.displayName,
+                workspaceSubfolderName = workspaceSubfolderName,
+                skipIfCommitShaEquals = if (forceFull) null else existingLink?.lastSyncedCommitSha,
+                existingFilesCount = existingLink?.filesCount ?: 0,
+                isActive = isActiveCheck,
+                onProgress = { p ->
+                    updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, p.taskTitle, p.detail, p.fraction)
+                },
+            )
+        ) {
+            is GitResult.Success -> {
+                branchMirrorStore.upsert(
+                    BranchMirrorLink(
+                        repoId = repo.repoId,
+                        branchFullName = branchFullName,
+                        branchShortName = branchShortName,
+                        parentTreeUri = workspaceTreeUri,
+                        subfolderName = res.data.subfolderName,
+                        displayPath = res.data.folderDisplayPath,
+                        lastSyncedCommitSha = res.data.syncedCommitSha,
+                        lastSyncedEpochMs = System.currentTimeMillis(),
+                        filesCount = res.data.filesExported,
+                        repoFolderName = res.data.repoFolderName,
+                    ),
+                )
+                if (res.data.skippedUnchanged) 0 else res.data.filesExported
+            }
+            is GitResult.Failure -> null
+        }
     }
 
     private fun collectAllRelativeFiles(root: File): List<String> {

@@ -1,9 +1,5 @@
 package com.example.ui.repos
 
-import android.content.Intent
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,10 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -32,11 +26,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -49,17 +39,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.common.SecurityUtils
 import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.core.security.SavedCredential
-import com.example.data.sync.SafSyncEngineImpl
-import com.example.domain.model.GitResult
+import com.example.data.sync.WorkspaceRoot
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.launch
 
 data class ClonePrefill(
@@ -75,19 +65,16 @@ fun AddRepoSheet(
     prefill: ClonePrefill,
     credentials: List<SavedCredential>,
     vault: CredentialVault,
-    safSyncEngine: SafSyncEngineImpl,
+    workspaceRoot: WorkspaceRoot?,
     onDismiss: () -> Unit,
     onStartClone: (
         url: String,
         displayName: String,
         branch: String?,
         authKeyId: String?,
-        safTreeUri: String?,
-        safDisplayName: String?,
         shallow: Boolean,
     ) -> Unit,
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -98,55 +85,13 @@ fun AddRepoSheet(
     var useNewToken by remember { mutableStateOf(false) }
     var newTokenValue by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
-    var mirrorToSaf by remember { mutableStateOf(false) }
-    var createSubfolder by remember { mutableStateOf(true) }
-    var subfolderName by remember(prefill) {
-        mutableStateOf(prefill.name.ifBlank { if (prefill.url.isNotBlank()) SecurityUtils.extractRepoName(prefill.url) else "" })
-    }
-    var pendingCreateSubfolder by remember { mutableStateOf(false) }
-    var safTreeUri by remember { mutableStateOf<String?>(null) }
-    var safDisplayName by remember { mutableStateOf<String?>(null) }
-    var safError by remember { mutableStateOf<String?>(null) }
     var shallowClone by remember { mutableStateOf(false) }
     var urlError by remember { mutableStateOf<String?>(null) }
 
-    val folderPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree(),
-    ) { uri: Uri? ->
-        val shouldCreate = pendingCreateSubfolder
-        pendingCreateSubfolder = false
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            } catch (_: Exception) {
-            }
-            safError = null
-            if (shouldCreate) {
-                val targetName = subfolderName.trim().ifBlank {
-                    displayName.trim().ifBlank { SecurityUtils.extractRepoName(url) }
-                }
-                scope.launch {
-                    when (val res = safSyncEngine.createSubfolderTreeUri(uri, targetName)) {
-                        is GitResult.Success -> {
-                            safTreeUri = res.data.first.toString()
-                            safDisplayName = res.data.second
-                            mirrorToSaf = true
-                        }
-                        is GitResult.Failure -> {
-                            safError = res.error.message
-                        }
-                    }
-                }
-            } else {
-                safTreeUri = uri.toString()
-                safDisplayName = safSyncEngine.resolveTreeDisplayName(uri)
-                mirrorToSaf = true
-            }
-        }
+    val previewRepoName = displayName.trim().ifBlank {
+        if (url.contains("/")) SecurityUtils.extractRepoName(url) else "<repo>"
     }
+    val previewBranch = branch.trim().ifBlank { "<branch>" }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -162,7 +107,7 @@ fun AddRepoSheet(
         ) {
             Text("Clone HTTPS Repository", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "PocketGit keeps .git safely inside fast app storage and optionally mirrors working files to a folder you pick.",
+                "Git data stays safely inside app storage. Cloned and pulled files automatically export into your Working Directory.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -173,9 +118,7 @@ fun AddRepoSheet(
                     url = it
                     urlError = null
                     if (displayName.isBlank() && it.contains("/")) {
-                        val extracted = SecurityUtils.extractRepoName(it)
-                        displayName = extracted
-                        if (subfolderName.isBlank()) subfolderName = extracted
+                        displayName = SecurityUtils.extractRepoName(it)
                     }
                 },
                 label = { Text("Remote HTTPS URL") },
@@ -195,12 +138,7 @@ fun AddRepoSheet(
             ) {
                 OutlinedTextField(
                     value = displayName,
-                    onValueChange = {
-                        if (subfolderName.isBlank() || subfolderName == displayName) {
-                            subfolderName = it
-                        }
-                        displayName = it
-                    },
+                    onValueChange = { displayName = it },
                     label = { Text("Display name") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -293,100 +231,39 @@ fun AddRepoSheet(
                 )
             }
 
-            // Storage mode toggle
-            Text("Working Files Location", style = MaterialTheme.typography.titleSmall)
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = !mirrorToSaf,
-                    onClick = { mirrorToSaf = false },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                    icon = { Icon(Icons.Rounded.PhoneAndroid, null, modifier = Modifier.size(16.dp)) },
-                ) {
-                    Text("App only")
-                }
-                SegmentedButton(
-                    selected = mirrorToSaf,
-                    onClick = { mirrorToSaf = true },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                    icon = { Icon(Icons.Rounded.Folder, null, modifier = Modifier.size(16.dp)) },
-                ) {
-                    Text("Mirror folder")
-                }
-            }
-            if (mirrorToSaf) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Create new subfolder", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Pick a parent folder and PocketGit creates a clean folder for this repo inside it.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = createSubfolder,
-                            onCheckedChange = {
-                                createSubfolder = it
-                                safError = null
-                            },
-                        )
-                    }
-                    if (createSubfolder) {
-                        OutlinedTextField(
-                            value = subfolderName,
-                            onValueChange = {
-                                subfolderName = it
-                                safError = null
-                            },
-                            label = { Text("New folder name") },
-                            placeholder = { Text(displayName.ifBlank { "my-repo" }) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("clone_subfolder_name_input"),
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            pendingCreateSubfolder = createSubfolder
-                            folderPicker.launch(null)
+            // Read-only Working Directory destination (no per-repo custom folder picker)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (workspaceRoot != null) "Auto-export destination" else "Working Directory not set",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = if (workspaceRoot != null) {
+                            "${workspaceRoot.effectiveDisplayPath} / $previewRepoName / $previewBranch"
+                        } else {
+                            "Set it once on the home screen and all repos auto-export there."
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("clone_pick_mirror_folder_button"),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (createSubfolder) Icons.Rounded.CreateNewFolder else Icons.Rounded.Folder,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = safDisplayName ?: if (createSubfolder) "Pick parent & create folder…" else "Choose existing folder…",
-                        )
-                    }
-                    if (safError != null) {
-                        Text(
-                            text = safError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
+                        fontFamily = if (workspaceRoot != null) JetBrainsMonoFontFamily else null,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
@@ -444,8 +321,6 @@ fun AddRepoSheet(
                             displayName.ifBlank { SecurityUtils.extractRepoName(validUrl) },
                             branch.trim().takeIf { it.isNotEmpty() },
                             finalCredId,
-                            if (mirrorToSaf) safTreeUri else null,
-                            if (mirrorToSaf) safDisplayName else null,
                             shallowClone,
                         )
                         onDismiss()

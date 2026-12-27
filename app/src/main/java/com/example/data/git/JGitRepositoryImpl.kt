@@ -1176,6 +1176,15 @@ class JGitRepositoryImpl(
                             } else {
                                 0
                             }
+                            val remoteHeadSha = if (b.isRemote) {
+                                b.headSha
+                            } else {
+                                try {
+                                    repo.resolve("${Constants.R_REMOTES}origin/${b.shortName}")?.name
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
                             com.example.domain.model.BranchOverviewItem(
                                 branch = b,
                                 latestCommit = latest,
@@ -1183,6 +1192,7 @@ class JGitRepositoryImpl(
                                 behindCount = tracking?.behindCount ?: 0,
                                 uniqueCommitsVsBase = uniqueVsBase,
                                 isBaseBranch = isBase,
+                                remoteHeadSha = remoteHeadSha,
                             )
                         }
                         GitResult.Success(items)

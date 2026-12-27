@@ -67,7 +67,9 @@ import com.example.domain.model.GitResult
 import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoJobState
 import com.example.domain.model.SyncPlan
+import com.example.data.sync.BranchMirrorLink
 import com.example.data.update.AppUpdateState
+import com.example.domain.model.GitProgress
 import com.example.ui.browser.RemoteBrowserScreen
 import com.example.ui.components.GlobalJobBanner
 import com.example.ui.detail.RepoDetailScreen
@@ -82,8 +84,10 @@ import com.example.ui.settings.SettingsScreen
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.update.AppUpdateSheet
 import com.example.ui.update.UpdateAvailableBanner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private sealed interface SubScreen {
@@ -123,6 +127,8 @@ fun PocketGitRoot(container: AppContainer) {
     )
     val activeJobs by container.jobCoordinator.activeJobs.collectAsStateWithLifecycle()
     val updateState by container.updateManager.state.collectAsStateWithLifecycle()
+    val allMirrorLinks by container.branchMirrorStore.allLinks.collectAsStateWithLifecycle()
+    val workspaceRoot by container.branchMirrorStore.workspaceRoot.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var topTab by remember { mutableIntStateOf(0) } // 0=Repos, 1=Browse, 2=Settings
@@ -137,6 +143,8 @@ fun PocketGitRoot(container: AppContainer) {
     var latestCommitsByRepo by remember { mutableStateOf<Map<String, CommitItem>>(emptyMap()) }
     var branchCountsByRepo by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var branchOverviewsByRepo by remember { mutableStateOf<Map<String, List<BranchOverviewItem>>>(emptyMap()) }
+    var syncingBranchKey by remember { mutableStateOf<String?>(null) }
+    var syncingBranchProgress by remember { mutableStateOf<GitProgress?>(null) }
 
     val reposMetaSignature = remember(repos) {
         repos.map { "${it.repoId}:${it.headCommitSha}:${it.behindCount}:${it.lastFetchedEpochMs}:${it.currentBranch}" }
@@ -193,6 +201,8 @@ fun PocketGitRoot(container: AppContainer) {
             vault = container.credentialVault,
             apiClient = container.remoteApiClient,
             updateManager = container.updateManager,
+            branchMirrorStore = container.branchMirrorStore,
+            safSyncEngine = container.safSyncEngine,
             onFinish = {
                 showOnboardingManually = false
                 scope.launch {
@@ -260,6 +270,131 @@ fun PocketGitRoot(container: AppContainer) {
                 )
                 snackbarHostState.showSnackbar("Linked folder: $display")
             }
+        }
+    }
+
+    val workspaceFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        } catch (_: Exception) {
+        }
+        scope.launch {
+            val pickedName = container.safSyncEngine.resolveTreeDisplayName(uri)
+            val subfolder = workspaceRoot?.rootFolderName?.ifBlank { "PocketGit" } ?: "PocketGit"
+            if (container.safSyncEngine.matchesFolderName(uri, subfolder)) {
+                container.branchMirrorStore.setWorkspaceRoot(
+                    treeUri = uri.toString(),
+                    displayName = pickedName,
+                    rootFolderName = "",
+                )
+                snackbarHostState.showSnackbar("Using working directory: $pickedName")
+            } else {
+                when (val res = container.safSyncEngine.ensureNestedDirDocId(uri, listOf(subfolder))) {
+                    is GitResult.Success -> {
+                        container.branchMirrorStore.setWorkspaceRoot(
+                            treeUri = uri.toString(),
+                            displayName = pickedName,
+                            rootFolderName = subfolder,
+                        )
+                        snackbarHostState.showSnackbar("Working directory ready: ${res.data.second}")
+                    }
+                    is GitResult.Failure -> {
+                        snackbarHostState.showSnackbar(res.error.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncBranchMirror(repo: RepositoryEntity, link: BranchMirrorLink) {
+        if (syncingBranchKey != null) return
+        val key = "${repo.repoId}:${link.branchFullName}"
+        scope.launch {
+            syncingBranchKey = key
+            syncingBranchProgress = GitProgress("Checking ${link.branchShortName}…")
+            val repoDir = File(repo.localPath)
+            val parentUriStr = workspaceRoot?.treeUri?.takeIf { it.isNotBlank() } ?: link.parentTreeUri
+            val parentUri = Uri.parse(parentUriStr)
+
+            val fetchRes = if (repo.remoteUrl.isNotBlank()) {
+                container.gitRepository.fetchSingleBranch(
+                    repoId = repo.repoId,
+                    repoDir = repoDir,
+                    remoteUrl = repo.remoteUrl,
+                    branchShortName = link.branchShortName,
+                    authKeyId = repo.authKeyId,
+                    isActive = { true },
+                    onProgress = { syncingBranchProgress = it },
+                )
+            } else null
+
+            val remoteSha = (fetchRes as? GitResult.Success)?.data.orEmpty()
+            val remoteBranchShort = link.branchShortName
+                .removePrefix("origin/")
+                .removePrefix("refs/remotes/origin/")
+                .removePrefix("refs/heads/")
+            val isRemoteLink = link.branchFullName.startsWith("refs/remotes/")
+            val localAheadCount = branchOverviewsByRepo[repo.repoId]
+                ?.firstOrNull { it.branch.fullName == link.branchFullName }
+                ?.aheadCount ?: 0
+            val exportRef = when {
+                isRemoteLink -> link.branchFullName
+                localAheadCount > 0 -> link.branchFullName
+                remoteSha.isNotBlank() -> "refs/remotes/origin/$remoteBranchShort"
+                else -> link.branchFullName
+            }
+            val fetchNote = if (fetchRes is GitResult.Failure) " (offline — checked local copy)" else ""
+
+            syncingBranchProgress = GitProgress("Syncing ${link.branchShortName}…")
+            when (
+                val res = container.safSyncEngine.exportBranchTreeToSaf(
+                    repoDir = repoDir,
+                    branchFullName = exportRef,
+                    branchShortName = link.branchShortName,
+                    parentTreeUri = parentUri,
+                    repoFolderName = repo.displayName,
+                    workspaceSubfolderName = workspaceRoot?.rootFolderName,
+                    skipIfCommitShaEquals = link.lastSyncedCommitSha,
+                    existingFilesCount = link.filesCount,
+                    onProgress = { syncingBranchProgress = it },
+                )
+            ) {
+                is GitResult.Success -> {
+                    container.branchMirrorStore.upsert(
+                        link.copy(
+                            parentTreeUri = parentUri.toString(),
+                            subfolderName = res.data.subfolderName,
+                            displayPath = res.data.folderDisplayPath,
+                            lastSyncedCommitSha = res.data.syncedCommitSha,
+                            lastSyncedEpochMs = System.currentTimeMillis(),
+                            filesCount = res.data.filesExported,
+                            repoFolderName = res.data.repoFolderName,
+                        ),
+                    )
+                    (container.gitRepository.getBranchesOverview(repoDir) as? GitResult.Success)?.let { updatedOverviews ->
+                        branchOverviewsByRepo = branchOverviewsByRepo + (repo.repoId to updatedOverviews.data)
+                        branchCountsByRepo = branchCountsByRepo + (repo.repoId to updatedOverviews.data.size)
+                    }
+                    val msg = if (res.data.skippedUnchanged) {
+                        "${link.branchShortName} is already up to date$fetchNote"
+                    } else {
+                        "Updated ${res.data.filesExported} files in ${link.branchShortName}$fetchNote"
+                    }
+                    snackbarHostState.showSnackbar(msg)
+                }
+                is GitResult.Failure -> {
+                    if (res.error.isSafError) {
+                        container.database.repositoryDao().update(repo.copy(safAccessLost = true))
+                    }
+                    snackbarHostState.showSnackbar(res.error.message)
+                }
+            }
+            syncingBranchKey = null
+            syncingBranchProgress = null
         }
     }
 
@@ -511,6 +646,18 @@ fun PocketGitRoot(container: AppContainer) {
                                         latestCommits = latestCommitsByRepo,
                                         branchCounts = branchCountsByRepo,
                                         branchOverviews = branchOverviewsByRepo,
+                                        mirrorLinks = allMirrorLinks,
+                                        workspaceRoot = workspaceRoot,
+                                        syncingBranchKey = syncingBranchKey,
+                                        syncingBranchProgress = syncingBranchProgress,
+                                        onSyncBranchMirror = { repo, link -> syncBranchMirror(repo, link) },
+                                        onUnlinkBranchMirror = { link ->
+                                            scope.launch {
+                                                container.branchMirrorStore.remove(link.repoId, link.branchFullName)
+                                                snackbarHostState.showSnackbar("Unlinked ${link.branchShortName} folder")
+                                            }
+                                        },
+                                        onPickWorkspaceFolder = { workspaceFolderPicker.launch(null) },
                                         onRepoClick = { subScreen = SubScreen.RepoDetail(it.repoId) },
                                         onOpenBranch = { repo, branchRef ->
                                             subScreen = SubScreen.RepoDetail(
@@ -618,16 +765,16 @@ fun PocketGitRoot(container: AppContainer) {
             prefill = prefill,
             credentials = credentials,
             vault = container.credentialVault,
-            safSyncEngine = container.safSyncEngine,
+            workspaceRoot = workspaceRoot,
             onDismiss = { cloneSheetPrefill = null },
-            onStartClone = { url, name, branch, credId, safUri, safName, shallow ->
+            onStartClone = { url, name, branch, credId, shallow ->
                 container.jobCoordinator.startClone(
                     remoteUrl = url,
                     displayName = name,
                     branch = branch,
                     authKeyId = credId,
-                    safTreeUri = safUri,
-                    safDisplayName = safName,
+                    safTreeUri = null,
+                    safDisplayName = null,
                     shallow = shallow,
                 )
                 topTab = 0
@@ -641,16 +788,18 @@ fun PocketGitRoot(container: AppContainer) {
             folderName = repo.safDisplayName ?: "Mirror Folder",
             onCompareConflict = { item ->
                 scope.launch {
-                    val intFile = SecurityUtils.resolveSafeRepoFile(File(repo.localPath), item.relativePath)
-                    val intText = if (intFile != null && intFile.exists()) intFile.readText(Charsets.UTF_8) else ""
-                    val extText = repo.safTreeUri?.let { container.safSyncEngine.readSafFileText(it, item.relativePath) }.orEmpty()
-                    val diff = UnifiedDiffParser.diffTexts(
-                        relativePath = item.relativePath,
-                        leftLabel = "Phone Repo",
-                        rightLabel = "Mirror Folder",
-                        leftText = intText,
-                        rightText = extText,
-                    )
+                    val diff = withContext(Dispatchers.IO) {
+                        val intFile = SecurityUtils.resolveSafeRepoFile(File(repo.localPath), item.relativePath)
+                        val intText = if (intFile != null && intFile.exists()) intFile.readText(Charsets.UTF_8) else ""
+                        val extText = repo.safTreeUri?.let { container.safSyncEngine.readSafFileText(it, item.relativePath) }.orEmpty()
+                        UnifiedDiffParser.diffTexts(
+                            relativePath = item.relativePath,
+                            leftLabel = "Phone Repo",
+                            rightLabel = "Mirror Folder",
+                            leftText = intText,
+                            rightText = extText,
+                        )
+                    }
                     conflictPreviewPlan = null
                     subScreen = SubScreen.DiffViewer(
                         repoId = repo.repoId,
