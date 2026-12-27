@@ -6,21 +6,27 @@ import com.example.core.security.RemoteProviderType
 import com.example.domain.model.AheadBehind
 import com.example.domain.model.BranchInfo
 import com.example.domain.model.CommitItem
+import com.example.domain.model.ConflictResolution
 import com.example.domain.model.GitError
 import com.example.domain.model.GitProgress
 import com.example.domain.model.GitResult
 import com.example.domain.model.PullOutcome
 import com.example.domain.model.PushOutcome
 import com.example.domain.model.RefBadge
+import com.example.domain.model.RepoFileEntry
+import com.example.domain.model.StashEntry
 import com.example.domain.model.WorkingTreeStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.eclipse.jgit.api.CheckoutCommand
 import org.eclipse.jgit.api.CreateBranchCommand
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.ListBranchCommand
 import org.eclipse.jgit.api.MergeCommand
+import org.eclipse.jgit.api.MergeResult
+import org.eclipse.jgit.api.ResetCommand
 import org.eclipse.jgit.diff.DiffEntry
 import org.eclipse.jgit.diff.DiffFormatter
 import org.eclipse.jgit.lib.BranchTrackingStatus
@@ -206,6 +212,45 @@ class JGitRepositoryImpl(
         }
     }
 
+    /**
+     * Fetches a single remote branch ref directly into `refs/remotes/origin/<name>` without touching HEAD
+     * or the working tree. Works cleanly on shallow clones as well as full clones.
+     */
+    suspend fun fetchSingleBranch(
+        repoId: String,
+        repoDir: File,
+        remoteUrl: String,
+        branchShortName: String,
+        authKeyId: String?,
+        isActive: () -> Boolean = { true },
+        onProgress: (GitProgress) -> Unit = {},
+    ): GitResult<String> = withContext(Dispatchers.IO) {
+        val remoteBranch = branchShortName
+            .removePrefix(Constants.R_REMOTES)
+            .removePrefix(Constants.R_HEADS)
+            .let { if (it.startsWith("origin/")) it.removePrefix("origin/") else it }
+            .trim()
+        if (remoteBranch.isEmpty()) {
+            return@withContext GitResult.Failure(GitError.Validation("Invalid branch name."))
+        }
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val creds = authProvider.credentialsFor(remoteUrl, authKeyId)
+                    git.fetch()
+                        .setCredentialsProvider(creds)
+                        .setRefSpecs(RefSpec("+refs/heads/$remoteBranch:refs/remotes/origin/$remoteBranch"))
+                        .setProgressMonitor(ThrottledProgressMonitor(isActive, onProgress))
+                        .call()
+                    val remoteSha = git.repository.resolve("refs/remotes/origin/$remoteBranch")?.name.orEmpty()
+                    GitResult.Success(remoteSha)
+                }
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
     suspend fun pullFastForward(
         repoId: String,
         repoDir: File,
@@ -264,6 +309,470 @@ class JGitRepositoryImpl(
                 GitResult.Failure(GitErrorMapper.map(t))
             }
         }
+    }
+
+    /**
+     * Tries a fast-forward pull first; if branches have diverged, falls back to a standard merge.
+     * Returns PullOutcome.hasConflicts = true when merge conflicts need manual resolution.
+     */
+    suspend fun pullWithMergeFallback(
+        repoId: String,
+        repoDir: File,
+        remoteUrl: String,
+        authKeyId: String?,
+        isActive: () -> Boolean,
+        onProgress: (GitProgress) -> Unit,
+    ): GitResult<PullOutcome> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val repo = git.repository
+                    val oldHead = repo.resolve(Constants.HEAD)?.name.orEmpty()
+                    val creds = authProvider.credentialsFor(remoteUrl, authKeyId)
+                    val monitor = ThrottledProgressMonitor(isActive, onProgress)
+
+                    val ffResult = git.pull()
+                        .setFastForward(MergeCommand.FastForwardMode.FF_ONLY)
+                        .setCredentialsProvider(creds)
+                        .setProgressMonitor(monitor)
+                        .call()
+
+                    if (ffResult.isSuccessful) {
+                        val newHead = repo.resolve(Constants.HEAD)?.name.orEmpty()
+                        val changedPaths = if (oldHead.isNotEmpty() && newHead.isNotEmpty() && oldHead != newHead) {
+                            diffChangedPaths(repo, oldHead, newHead)
+                        } else emptyList()
+                        val commitsPulled = if (oldHead.isNotEmpty() && newHead.isNotEmpty() && oldHead != newHead) {
+                            countCommitsBetween(repo, oldHead, newHead)
+                        } else 0
+                        return@withContext GitResult.Success(
+                            PullOutcome(
+                                oldHeadSha = oldHead,
+                                newHeadSha = newHead,
+                                changedPaths = changedPaths,
+                                commitsPulled = commitsPulled,
+                                upToDate = oldHead == newHead,
+                                merged = false,
+                            ),
+                        )
+                    }
+
+                    val ffStatus = ffResult.mergeResult?.mergeStatus
+                    if (ffStatus == MergeResult.MergeStatus.ABORTED) {
+                        // Diverged history — fall back to a regular merge commit
+                        onProgress(GitProgress("Branches diverged — merging…"))
+                        val mergePull = git.pull()
+                            .setFastForward(MergeCommand.FastForwardMode.FF)
+                            .setCredentialsProvider(creds)
+                            .setProgressMonitor(monitor)
+                            .call()
+
+                        val mStatus = mergePull.mergeResult?.mergeStatus
+                        if (mStatus == MergeResult.MergeStatus.CONFLICTING) {
+                            val conflicted = git.status().call().conflicting.sorted()
+                            return@withContext GitResult.Success(
+                                PullOutcome(
+                                    oldHeadSha = oldHead,
+                                    newHeadSha = oldHead,
+                                    changedPaths = conflicted,
+                                    commitsPulled = 0,
+                                    upToDate = false,
+                                    merged = true,
+                                    hasConflicts = true,
+                                    conflictedPaths = conflicted,
+                                ),
+                            )
+                        }
+                        if (!mergePull.isSuccessful) {
+                            val reason = mStatus?.name ?: "MERGE_FAILED"
+                            return@withContext GitResult.Failure(
+                                GitError.NonFastForward("Merge pull could not complete ($reason). Review local changes or stash first."),
+                            )
+                        }
+
+                        val newHead = repo.resolve(Constants.HEAD)?.name.orEmpty()
+                        val changedPaths = if (oldHead.isNotEmpty() && newHead.isNotEmpty() && oldHead != newHead) {
+                            diffChangedPaths(repo, oldHead, newHead)
+                        } else emptyList()
+                        val commitsPulled = if (oldHead.isNotEmpty() && newHead.isNotEmpty() && oldHead != newHead) {
+                            countCommitsBetween(repo, oldHead, newHead)
+                        } else 0
+                        return@withContext GitResult.Success(
+                            PullOutcome(
+                                oldHeadSha = oldHead,
+                                newHeadSha = newHead,
+                                changedPaths = changedPaths,
+                                commitsPulled = commitsPulled,
+                                upToDate = oldHead == newHead,
+                                merged = true,
+                            ),
+                        )
+                    }
+
+                    val statusName = ffStatus?.name ?: "FAILED"
+                    GitResult.Failure(
+                        GitError.NonFastForward("Cannot pull ($statusName). Commit, stash, or discard local changes first."),
+                    )
+                }
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun isMergeInProgress(repoDir: File): Boolean = withContext(Dispatchers.IO) {
+        try {
+            File(repoDir, ".git/MERGE_HEAD").exists()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun resolveConflictFile(
+        repoId: String,
+        repoDir: File,
+        path: String,
+        resolution: ConflictResolution,
+    ): GitResult<Unit> = withContext(Dispatchers.IO) {
+        if (SecurityUtils.isInsideGitDir(path)) {
+            return@withContext GitResult.Failure(GitError.Validation("Refusing to touch .git directory."))
+        }
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val stage = if (resolution == ConflictResolution.OURS) {
+                        CheckoutCommand.Stage.OURS
+                    } else {
+                        CheckoutCommand.Stage.THEIRS
+                    }
+                    try {
+                        git.checkout()
+                            .addPath(path)
+                            .setStage(stage)
+                            .call()
+                        git.add().addFilepattern(path).call()
+                    } catch (_: Exception) {
+                        // One side may have deleted the file in the merge conflict
+                        val targetFile = File(repoDir, path)
+                        if (targetFile.exists()) {
+                            git.add().addFilepattern(path).call()
+                        } else {
+                            git.rm().addFilepattern(path).call()
+                        }
+                    }
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun completeMergeCommit(
+        repoId: String,
+        repoDir: File,
+        message: String,
+        authorName: String,
+        authorEmail: String,
+    ): GitResult<String> = withContext(Dispatchers.IO) {
+        if (authorName.isBlank() || authorEmail.isBlank()) {
+            return@withContext GitResult.Failure(GitError.Validation("Set your Git author name and email in Settings first."))
+        }
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val remaining = git.status().call().conflicting
+                    if (remaining.isNotEmpty()) {
+                        return@withContext GitResult.Failure(
+                            GitError.Validation("Resolve all ${remaining.size} remaining conflict(s) before committing."),
+                        )
+                    }
+                    val person = PersonIdent(authorName.trim(), authorEmail.trim())
+                    val commitMsg = message.trim().ifBlank { "Merge remote-tracking branch" }
+                    val rev = git.commit()
+                        .setMessage(commitMsg)
+                        .setAuthor(person)
+                        .setCommitter(person)
+                        .call()
+                    GitResult.Success(rev.name)
+                }
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun abortMerge(repoId: String, repoDir: File): GitResult<Unit> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    git.reset()
+                        .setMode(ResetCommand.ResetType.HARD)
+                        .setRef(Constants.HEAD)
+                        .call()
+                    val gitDir = git.repository.directory
+                    File(gitDir, "MERGE_HEAD").delete()
+                    File(gitDir, "MERGE_MSG").delete()
+                    File(gitDir, "MERGE_MODE").delete()
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun discardFile(repoId: String, repoDir: File, path: String): GitResult<Unit> = withContext(Dispatchers.IO) {
+        if (SecurityUtils.isInsideGitDir(path)) {
+            return@withContext GitResult.Failure(GitError.Validation("Refusing to modify .git directory."))
+        }
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val st = git.status().call()
+                    if (path in st.untracked) {
+                        val file = File(repoDir, path)
+                        if (file.canonicalPath.startsWith(repoDir.canonicalPath) && file.exists()) {
+                            file.deleteRecursively()
+                        }
+                    } else {
+                        try {
+                            git.reset().addPath(path).call()
+                        } catch (_: Exception) {
+                        }
+                        git.checkout()
+                            .setStartPoint(Constants.HEAD)
+                            .addPath(path)
+                            .call()
+                    }
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun discardAllChanges(repoId: String, repoDir: File): GitResult<Unit> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    git.reset()
+                        .setMode(ResetCommand.ResetType.HARD)
+                        .setRef(Constants.HEAD)
+                        .call()
+                    git.clean()
+                        .setCleanDirectories(true)
+                        .setIgnore(true)
+                        .call()
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun listStashes(repoDir: File): List<StashEntry> = withContext(Dispatchers.IO) {
+        try {
+            Git.open(repoDir).use { git ->
+                git.stashList().call().mapIndexed { idx, commit ->
+                    StashEntry(
+                        index = idx,
+                        refName = "stash@{$idx}",
+                        sha = commit.name,
+                        shortMessage = commit.shortMessage.ifBlank { "WIP stash" },
+                        authorName = commit.authorIdent?.name.orEmpty(),
+                        timeEpochMs = commit.commitTime.toLong() * 1000L,
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun createStash(
+        repoId: String,
+        repoDir: File,
+        message: String,
+        includeUntracked: Boolean = true,
+    ): GitResult<String> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val cmd = git.stashCreate()
+                        .setIncludeUntracked(includeUntracked)
+                    val trimmed = message.trim()
+                    if (trimmed.isNotEmpty()) {
+                        cmd.setWorkingDirectoryMessage(trimmed)
+                        cmd.setIndexMessage(trimmed)
+                    }
+                    val stash = cmd.call()
+                        ?: return@withContext GitResult.Failure(GitError.Validation("No uncommitted changes to stash."))
+                    GitResult.Success(stash.name)
+                }
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun applyStash(
+        repoId: String,
+        repoDir: File,
+        stashIndex: Int,
+        dropAfter: Boolean = false,
+    ): GitResult<Unit> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    git.stashApply()
+                        .setStashRef("stash@{$stashIndex}")
+                        .call()
+                    if (dropAfter) {
+                        git.stashDrop()
+                            .setStashRef(stashIndex)
+                            .call()
+                    }
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun dropStash(
+        repoId: String,
+        repoDir: File,
+        stashIndex: Int,
+    ): GitResult<Unit> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    git.stashDrop()
+                        .setStashRef(stashIndex)
+                        .call()
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun deleteLocalBranch(
+        repoId: String,
+        repoDir: File,
+        branchShortName: String,
+        force: Boolean = true,
+    ): GitResult<Unit> = withContext(Dispatchers.IO) {
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val current = git.repository.branch
+                    if (current == branchShortName) {
+                        return@withContext GitResult.Failure(
+                            GitError.Validation("Cannot delete the active branch ($current). Switch to another branch first."),
+                        )
+                    }
+                    git.branchDelete()
+                        .setBranchNames(branchShortName)
+                        .setForce(force)
+                        .call()
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun deleteRemoteBranch(
+        repoId: String,
+        repoDir: File,
+        remoteUrl: String,
+        branchShortName: String,
+        authKeyId: String?,
+        isActive: () -> Boolean = { true },
+    ): GitResult<Unit> = withContext(Dispatchers.IO) {
+        val cleanName = branchShortName
+            .removePrefix(Constants.R_REMOTES)
+            .removePrefix("origin/")
+            .trim()
+        if (cleanName.isBlank()) {
+            return@withContext GitResult.Failure(GitError.Validation("Invalid remote branch name."))
+        }
+        lockManager.lockFor(repoId).withLock {
+            try {
+                Git.open(repoDir).use { git ->
+                    val creds = authProvider.credentialsFor(remoteUrl, authKeyId)
+                    val results = git.push()
+                        .setRemote("origin")
+                        .setRefSpecs(RefSpec(":refs/heads/$cleanName"))
+                        .setCredentialsProvider(creds)
+                        .setProgressMonitor(ThrottledProgressMonitor(isActive, {}))
+                        .call()
+                    val failed = results.flatMap { it.remoteUpdates }.firstOrNull {
+                        it.status != RemoteRefUpdate.Status.OK && it.status != RemoteRefUpdate.Status.NON_EXISTING
+                    }
+                    if (failed != null) {
+                        val reason = SecurityUtils.scrubTokens(failed.message ?: failed.status.name)
+                        return@withContext GitResult.Failure(GitError.Unknown("Remote delete failed: $reason"))
+                    }
+                    // Also prune local tracking ref so branch disappears right away
+                    try {
+                        git.branchDelete()
+                            .setBranchNames("${Constants.R_REMOTES}origin/$cleanName")
+                            .setForce(true)
+                            .call()
+                    } catch (_: Exception) {
+                    }
+                }
+                GitResult.Success(Unit)
+            } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    suspend fun searchFiles(
+        repoDir: File,
+        query: String,
+        limit: Int = 100,
+    ): List<RepoFileEntry> = withContext(Dispatchers.IO) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty() || !repoDir.exists()) return@withContext emptyList()
+        val matches = mutableListOf<RepoFileEntry>()
+        val rootPath = repoDir.canonicalPath.trimEnd(File.separatorChar) + File.separatorChar
+        fun walk(dir: File) {
+            if (matches.size >= limit) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (matches.size >= limit) return
+                if (child.name == ".git") continue
+                val rel = try {
+                    val canon = child.canonicalPath
+                    if (!canon.startsWith(rootPath)) continue
+                    canon.removePrefix(rootPath).replace(File.separatorChar, '/')
+                } catch (_: Exception) {
+                    continue
+                }
+                if (child.isDirectory) {
+                    if (rel.lowercase().contains(q) || child.name.lowercase().contains(q)) {
+                        matches.add(RepoFileEntry(child.name, rel, true, 0L, child.lastModified()))
+                    }
+                    walk(child)
+                } else {
+                    if (rel.lowercase().contains(q) || child.name.lowercase().contains(q)) {
+                        matches.add(RepoFileEntry(child.name, rel, false, child.length(), child.lastModified()))
+                    }
+                }
+            }
+        }
+        walk(repoDir)
+        matches.sortedWith(compareBy<RepoFileEntry>({ !it.isDirectory }, { it.relativePath.lowercase() }))
     }
 
     suspend fun getLogPage(

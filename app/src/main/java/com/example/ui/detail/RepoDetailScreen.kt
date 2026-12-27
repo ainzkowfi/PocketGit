@@ -31,22 +31,29 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CompareArrows
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestoreFromTrash
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -87,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.common.TimeFormatter
 import com.example.core.database.CommitBookmarkEntity
 import com.example.core.database.RepositoryEntity
@@ -94,6 +102,8 @@ import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.data.git.JGitRepositoryImpl
 import com.example.data.remote.RemoteHostApiClient
+import com.example.data.sync.BranchMirrorLink
+import com.example.data.sync.BranchMirrorStore
 import com.example.data.sync.SafSyncEngineImpl
 import com.example.domain.git.BranchTimelineBuilder
 import com.example.domain.git.BranchTimelineModel
@@ -102,6 +112,7 @@ import com.example.domain.git.GraphNodeRow
 import com.example.domain.model.BranchInfo
 import com.example.domain.model.BranchOverviewItem
 import com.example.domain.model.CommitItem
+import com.example.domain.model.ConflictResolution
 import com.example.domain.model.GitProgress
 import com.example.domain.model.GitResult
 import com.example.domain.model.IncomingUpdatesInfo
@@ -109,6 +120,7 @@ import com.example.domain.model.PullRequestFileChange
 import com.example.domain.model.PullRequestItem
 import com.example.domain.model.RepoFileEntry
 import com.example.domain.model.RepoJobState
+import com.example.domain.model.StashEntry
 import com.example.domain.model.TimelineBranchTrack
 import com.example.domain.model.WorkingTreeStatus
 import com.example.ui.components.BranchPill
@@ -133,6 +145,7 @@ fun RepoDetailScreen(
     authorEmail: String,
     gitRepo: JGitRepositoryImpl,
     safSyncEngine: SafSyncEngineImpl,
+    branchMirrorStore: BranchMirrorStore,
     apiClient: RemoteHostApiClient,
     credentialVault: CredentialVault,
     initialTab: Int = 0,
@@ -190,10 +203,22 @@ fun RepoDetailScreen(
     var commitMessage by remember { mutableStateOf("") }
     var currentFolderRel by remember { mutableStateOf("") }
     var fileEntries by remember { mutableStateOf<List<RepoFileEntry>>(emptyList()) }
+    var fileSearchQuery by remember(repo.repoId) { mutableStateOf("") }
+    var fileSearchResults by remember(repo.repoId) { mutableStateOf<List<RepoFileEntry>>(emptyList()) }
+    var commitSearchQuery by remember(repo.repoId) { mutableStateOf("") }
     var incomingInfo by remember { mutableStateOf<IncomingUpdatesInfo?>(null) }
     var exportingBranchFullName by remember { mutableStateOf<String?>(null) }
+    var syncingAllMirrors by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableStateOf<GitProgress?>(null) }
     var pendingExportAfterPick by remember { mutableStateOf<BranchOverviewItem?>(null) }
+    var stashes by remember(repo.repoId) { mutableStateOf<List<StashEntry>>(emptyList()) }
+    var showStashSheet by remember { mutableStateOf(false) }
+    var showConflictSheet by remember { mutableStateOf(false) }
+    var mergeInProgress by remember(repo.repoId) { mutableStateOf(false) }
+    var workingTreeActionBusy by remember { mutableStateOf(false) }
+    var confirmDiscardFilePath by remember { mutableStateOf<String?>(null) }
+    var confirmDiscardAll by remember { mutableStateOf(false) }
+    var confirmDeleteBranchItem by remember { mutableStateOf<BranchOverviewItem?>(null) }
 
     val bookmarkedShas = remember(bookmarks) { bookmarks.map { it.commitSha }.toSet() }
     val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
@@ -207,62 +232,13 @@ fun RepoDetailScreen(
         baseBranchRef?.removePrefix("refs/heads/")?.removePrefix("refs/remotes/")
     }
     val canFilterUnique = baseBranchRef != null && baseBranchRef != historyBranchRef
+    val allMirrorLinks by branchMirrorStore.allLinks.collectAsStateWithLifecycle()
+    val repoMirrorLinks = remember(allMirrorLinks, repo.repoId) {
+        allMirrorLinks
+            .filter { it.repoId == repo.repoId }
+            .associateBy { it.branchFullName }
+    }
     val hasValidMirrorParent = !repo.safTreeUri.isNullOrBlank() && !repo.safAccessLost
-
-    fun runBranchExport(item: BranchOverviewItem, parentTreeUri: Uri) {
-        scope.launch {
-            exportingBranchFullName = item.branch.fullName
-            exportProgress = GitProgress("Preparing ${item.branch.shortName}…")
-            when (
-                val res = safSyncEngine.exportBranchTreeToSaf(
-                    repoDir = repoDir,
-                    branchFullName = item.branch.fullName,
-                    branchShortName = item.branch.shortName,
-                    parentTreeUri = parentTreeUri,
-                    onProgress = { exportProgress = it },
-                )
-            ) {
-                is GitResult.Success -> {
-                    onNotify("Exported ${res.data.filesExported} files to ${res.data.folderDisplayPath}")
-                }
-                is GitResult.Failure -> {
-                    if (res.error.isSafError) {
-                        onUpdateRepoMeta(repo.copy(safAccessLost = true))
-                    }
-                    onNotify(res.error.message)
-                }
-            }
-            exportingBranchFullName = null
-            exportProgress = null
-        }
-    }
-
-    val branchExportFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
-        val pending = pendingExportAfterPick
-        pendingExportAfterPick = null
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            } catch (_: Exception) {
-            }
-            val display = safSyncEngine.resolveTreeDisplayName(uri)
-            onUpdateRepoMeta(
-                repo.copy(
-                    safTreeUri = uri.toString(),
-                    safDisplayName = display,
-                    safAccessLost = false,
-                ),
-            )
-            if (pending != null) {
-                runBranchExport(pending, uri)
-            } else {
-                onNotify("Selected export folder: $display")
-            }
-        }
-    }
 
     suspend fun resolveCredential(): Pair<RemoteProviderType?, String?> {
         val meta = repo.authKeyId?.let { credentialVault.getCredentialById(it) }
@@ -322,8 +298,181 @@ fun RepoDetailScreen(
         val (baseC, perBranchC) = gitRepo.getTimelineCommitsBundle(repoDir)
         timelineBaseCommits = baseC
         timelineBranchCommits = perBranchC
+        stashes = gitRepo.listStashes(repoDir)
+        mergeInProgress = gitRepo.isMergeInProgress(repoDir)
         loadingBranchOverviews = false
         return fetchedBranches?.size ?: branches.size
+    }
+
+    fun runSyncAllMirrors() {
+        val targets = repoMirrorLinks.values.toList()
+        if (targets.isEmpty() || syncingAllMirrors || exportingBranchFullName != null) return
+        scope.launch {
+            syncingAllMirrors = true
+            var okCount = 0
+            var failCount = 0
+            targets.forEachIndexed { idx, link ->
+                exportingBranchFullName = link.branchFullName
+                exportProgress = GitProgress("Syncing ${idx + 1}/${targets.size}: ${link.branchShortName}…")
+                val parentUri = Uri.parse(link.parentTreeUri)
+                val fetchRes = if (repo.remoteUrl.isNotBlank()) {
+                    gitRepo.fetchSingleBranch(
+                        repoId = repo.repoId,
+                        repoDir = repoDir,
+                        remoteUrl = repo.remoteUrl,
+                        branchShortName = link.branchShortName,
+                        authKeyId = repo.authKeyId,
+                        isActive = { true },
+                        onProgress = { exportProgress = it },
+                    )
+                } else null
+                val remoteSha = (fetchRes as? GitResult.Success)?.data.orEmpty()
+                val remoteBranchShort = link.branchShortName
+                    .removePrefix("origin/")
+                    .removePrefix("refs/remotes/origin/")
+                    .removePrefix("refs/heads/")
+                val isRemoteLink = link.branchFullName.startsWith("refs/remotes/")
+                val exportRef = when {
+                    isRemoteLink -> link.branchFullName
+                    remoteSha.isNotBlank() -> "refs/remotes/origin/$remoteBranchShort"
+                    else -> link.branchFullName
+                }
+                when (
+                    val res = safSyncEngine.exportBranchTreeToSaf(
+                        repoDir = repoDir,
+                        branchFullName = exportRef,
+                        branchShortName = link.branchShortName,
+                        parentTreeUri = parentUri,
+                        onProgress = { exportProgress = it },
+                    )
+                ) {
+                    is GitResult.Success -> {
+                        branchMirrorStore.upsert(
+                            link.copy(
+                                subfolderName = res.data.subfolderName,
+                                displayPath = res.data.folderDisplayPath,
+                                lastSyncedCommitSha = res.data.syncedCommitSha,
+                                lastSyncedEpochMs = System.currentTimeMillis(),
+                                filesCount = res.data.filesExported,
+                            ),
+                        )
+                        okCount++
+                    }
+                    is GitResult.Failure -> {
+                        failCount++
+                        if (res.error.isSafError) {
+                            onUpdateRepoMeta(repo.copy(safAccessLost = true))
+                        }
+                    }
+                }
+            }
+            exportingBranchFullName = null
+            exportProgress = null
+            syncingAllMirrors = false
+            refreshStatusAndBranches()
+            onNotify(
+                if (failCount == 0) "Synced all $okCount mirrored branch folder(s)"
+                else "Synced $okCount folder(s), $failCount failed",
+            )
+        }
+    }
+
+    fun runFetchAndMirrorBranch(item: BranchOverviewItem, parentTreeUri: Uri) {
+        scope.launch {
+            exportingBranchFullName = item.branch.fullName
+            exportProgress = GitProgress("Fetching ${item.branch.shortName}…")
+
+            // Step 1: targeted single-branch fetch (never switches HEAD, works on shallow clones too)
+            val fetchRes = if (repo.remoteUrl.isNotBlank()) {
+                gitRepo.fetchSingleBranch(
+                    repoId = repo.repoId,
+                    repoDir = repoDir,
+                    remoteUrl = repo.remoteUrl,
+                    branchShortName = item.branch.shortName,
+                    authKeyId = repo.authKeyId,
+                    isActive = { true },
+                    onProgress = { exportProgress = it },
+                )
+            } else {
+                null
+            }
+            val remoteSha = (fetchRes as? GitResult.Success)?.data.orEmpty()
+            val remoteBranchShort = item.branch.shortName
+                .removePrefix("origin/")
+                .removePrefix("refs/remotes/origin/")
+                .removePrefix("refs/heads/")
+            val exportRef = when {
+                item.branch.isRemote -> item.branch.fullName
+                remoteSha.isNotBlank() -> "refs/remotes/origin/$remoteBranchShort"
+                else -> item.branch.fullName
+            }
+            val fetchNote = if (fetchRes is GitResult.Failure) " (offline — used local copy)" else ""
+
+            // Step 2: export directly into <parent>/<branch-name>/ through persisted parentTreeUri
+            exportProgress = GitProgress("Mirroring ${item.branch.shortName}…")
+            when (
+                val res = safSyncEngine.exportBranchTreeToSaf(
+                    repoDir = repoDir,
+                    branchFullName = exportRef,
+                    branchShortName = item.branch.shortName,
+                    parentTreeUri = parentTreeUri,
+                    onProgress = { exportProgress = it },
+                )
+            ) {
+                is GitResult.Success -> {
+                    branchMirrorStore.upsert(
+                        BranchMirrorLink(
+                            repoId = repo.repoId,
+                            branchFullName = item.branch.fullName,
+                            branchShortName = item.branch.shortName,
+                            parentTreeUri = parentTreeUri.toString(),
+                            subfolderName = res.data.subfolderName,
+                            displayPath = res.data.folderDisplayPath,
+                            lastSyncedCommitSha = res.data.syncedCommitSha,
+                            lastSyncedEpochMs = System.currentTimeMillis(),
+                            filesCount = res.data.filesExported,
+                        ),
+                    )
+                    refreshStatusAndBranches()
+                    onNotify("Mirrored ${res.data.filesExported} files to ${res.data.folderDisplayPath}$fetchNote")
+                }
+                is GitResult.Failure -> {
+                    if (res.error.isSafError) {
+                        onUpdateRepoMeta(repo.copy(safAccessLost = true))
+                    }
+                    onNotify(res.error.message)
+                }
+            }
+            exportingBranchFullName = null
+            exportProgress = null
+        }
+    }
+
+    val branchExportFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        val pending = pendingExportAfterPick
+        pendingExportAfterPick = null
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            } catch (_: Exception) {
+            }
+            val display = safSyncEngine.resolveTreeDisplayName(uri)
+            onUpdateRepoMeta(
+                repo.copy(
+                    safTreeUri = uri.toString(),
+                    safDisplayName = display,
+                    safAccessLost = false,
+                ),
+            )
+            if (pending != null) {
+                runFetchAndMirrorBranch(pending, uri)
+            } else {
+                onNotify("Selected mirror parent folder: $display")
+            }
+        }
     }
 
     suspend fun loadCommits(reset: Boolean) {
@@ -418,6 +567,11 @@ fun RepoDetailScreen(
 
     LaunchedEffect(currentFolderRel) {
         loadFiles(currentFolderRel)
+    }
+
+    LaunchedEffect(fileSearchQuery, repo.repoId) {
+        val q = fileSearchQuery.trim()
+        fileSearchResults = if (q.isEmpty()) emptyList() else gitRepo.searchFiles(repoDir, q)
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -739,9 +893,43 @@ fun RepoDetailScreen(
                         }
                     }
 
+                    if (commits.isNotEmpty() || commitSearchQuery.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = commitSearchQuery,
+                            onValueChange = { commitSearchQuery = it },
+                            placeholder = { Text("Search commits, authors, or SHA…", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = if (commitSearchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { commitSearchQuery = "" }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else null,
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .testTag("history_search_input"),
+                        )
+                    }
+
+                    val filteredGraphRows = remember(graphRows, commitSearchQuery) {
+                        val q = commitSearchQuery.trim().lowercase()
+                        if (q.isEmpty()) graphRows
+                        else graphRows.filter { row ->
+                            val c = row.commit
+                            c.shortMessage.lowercase().contains(q) ||
+                                c.fullMessage.lowercase().contains(q) ||
+                                c.authorName.lowercase().contains(q) ||
+                                c.sha.lowercase().contains(q)
+                        }
+                    }
+
                     if (loadingCommits) {
                         ShimmerSkeletonList(count = 7)
-                    } else if (commits.isEmpty()) {
+                    } else if (filteredGraphRows.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -754,19 +942,19 @@ fun RepoDetailScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = if (uniqueOnly && baseBranchLabel != null) {
-                                        "No commits unique to $viewingBranchLabel yet"
-                                    } else {
-                                        "No commits on $viewingBranchLabel"
+                                    text = when {
+                                        commitSearchQuery.isNotBlank() -> "No commits matching \"$commitSearchQuery\""
+                                        uniqueOnly && baseBranchLabel != null -> "No commits unique to $viewingBranchLabel yet"
+                                        else -> "No commits on $viewingBranchLabel"
                                     },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = if (uniqueOnly && baseBranchLabel != null) {
-                                        "This branch matches $baseBranchLabel with no separate commits."
-                                    } else {
-                                        "Fetch or pull to load commit history for this branch."
+                                    text = when {
+                                        commitSearchQuery.isNotBlank() -> "Try a different message, author, or SHA prefix."
+                                        uniqueOnly && baseBranchLabel != null -> "This branch matches $baseBranchLabel with no separate commits."
+                                        else -> "Fetch or pull to load commit history for this branch."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -784,7 +972,7 @@ fun RepoDetailScreen(
                             contentPadding = PaddingValues(start = 8.dp, end = 12.dp, bottom = 24.dp),
                         ) {
                             val incoming = incomingInfo
-                            if (viewingCurrentBranch && incoming != null && incoming.commits.isNotEmpty()) {
+                            if (viewingCurrentBranch && incoming != null && incoming.commits.isNotEmpty() && commitSearchQuery.isBlank()) {
                                 item(key = "incoming_updates_card") {
                                     IncomingUpdatesCard(
                                         info = incoming,
@@ -795,7 +983,7 @@ fun RepoDetailScreen(
                                     )
                                 }
                             }
-                            items(graphRows, key = { it.commit.sha }) { row ->
+                            items(filteredGraphRows, key = { it.commit.sha }) { row ->
                                 CommitGraphRowItem(
                                     row = row,
                                     laneColors = extra.branchLanes,
@@ -804,7 +992,7 @@ fun RepoDetailScreen(
                                     onToggleBookmark = { onToggleBookmark(row.commit, row.commit.sha in bookmarkedShas) },
                                 )
                             }
-                            if (hasMoreCommits) {
+                            if (hasMoreCommits && commitSearchQuery.isBlank()) {
                                 item {
                                     Box(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -825,9 +1013,20 @@ fun RepoDetailScreen(
                 ChangesTabContent(
                     repo = repo,
                     status = status,
+                    stashCount = stashes.size,
+                    mergeInProgress = mergeInProgress || status.conflicted.isNotEmpty(),
                     commitMessage = commitMessage,
                     onCommitMessageChange = { commitMessage = it },
                     onScanSafConflicts = onScanSafConflicts,
+                    onOpenStash = {
+                        scope.launch {
+                            stashes = gitRepo.listStashes(repoDir)
+                            showStashSheet = true
+                        }
+                    },
+                    onOpenConflictResolver = { showConflictSheet = true },
+                    onDiscardAll = { confirmDiscardAll = true },
+                    onDiscardFile = { path -> confirmDiscardFilePath = path },
                     onStageAll = {
                         scope.launch {
                             val all = (status.modified + status.untracked + status.deleted).distinct()
@@ -868,7 +1067,13 @@ fun RepoDetailScreen(
                 FilesTabContent(
                     currentFolderRel = currentFolderRel,
                     entries = fileEntries,
-                    onNavigateFolder = { currentFolderRel = it },
+                    searchQuery = fileSearchQuery,
+                    searchResults = fileSearchResults,
+                    onSearchQueryChange = { fileSearchQuery = it },
+                    onNavigateFolder = {
+                        fileSearchQuery = ""
+                        currentFolderRel = it
+                    },
                     onOpenFile = onOpenFileEditor,
                     modifier = Modifier.weight(1f),
                 )
@@ -876,11 +1081,13 @@ fun RepoDetailScreen(
             3 -> {
                 BranchesTabContent(
                     items = branchOverviews,
+                    mirrorLinks = repoMirrorLinks,
                     loading = loadingBranchOverviews,
                     fetchingBranches = fetchingBranches,
                     mirrorFolderName = repo.safDisplayName,
                     hasLinkedMirror = hasValidMirrorParent,
                     exportingBranchFullName = exportingBranchFullName,
+                    syncingAllMirrors = syncingAllMirrors,
                     exportProgress = exportProgress,
                     onFetchAllBranches = {
                         scope.launch {
@@ -937,15 +1144,25 @@ fun RepoDetailScreen(
                             }
                         }
                     },
-                    onExportBranchFolder = { item ->
-                        val existingUri = repo.safTreeUri
-                        if (hasValidMirrorParent && !existingUri.isNullOrBlank()) {
-                            runBranchExport(item, Uri.parse(existingUri))
+                    onFetchAndMirrorBranch = { item ->
+                        val existingLinkUri = repoMirrorLinks[item.branch.fullName]?.parentTreeUri
+                        val parentUriStr = existingLinkUri?.takeIf { it.isNotBlank() }
+                            ?: repo.safTreeUri?.takeIf { hasValidMirrorParent && it.isNotBlank() }
+                        if (!parentUriStr.isNullOrBlank()) {
+                            runFetchAndMirrorBranch(item, Uri.parse(parentUriStr))
                         } else {
                             pendingExportAfterPick = item
                             branchExportFolderPicker.launch(null)
                         }
                     },
+                    onSyncAllMirrors = { runSyncAllMirrors() },
+                    onUnlinkBranchMirror = { item ->
+                        scope.launch {
+                            branchMirrorStore.remove(repo.repoId, item.branch.fullName)
+                            onNotify("Unlinked ${item.branch.shortName} folder")
+                        }
+                    },
+                    onDeleteBranch = { item -> confirmDeleteBranchItem = item },
                     onPickMirrorParent = {
                         pendingExportAfterPick = null
                         branchExportFolderPicker.launch(null)
@@ -1068,6 +1285,230 @@ fun RepoDetailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreateBranchDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showConflictSheet) {
+        ConflictResolverSheet(
+            conflictedPaths = status.conflicted,
+            branchName = repo.currentBranch,
+            isBusy = workingTreeActionBusy,
+            onResolveFile = { path, resolution ->
+                scope.launch {
+                    workingTreeActionBusy = true
+                    when (val res = gitRepo.resolveConflictFile(repo.repoId, repoDir, path, resolution)) {
+                        is GitResult.Success -> {
+                            refreshStatusAndBranches()
+                            onNotify(
+                                if (resolution == ConflictResolution.OURS) "Kept local version of ${path.substringAfterLast('/')}"
+                                else "Took incoming version of ${path.substringAfterLast('/')}",
+                            )
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onEditFile = { path ->
+                showConflictSheet = false
+                onOpenFileEditor(path)
+            },
+            onCompleteMerge = { msg ->
+                scope.launch {
+                    workingTreeActionBusy = true
+                    val effName = repo.gitAuthorName?.takeIf { it.isNotBlank() } ?: authorName
+                    val effEmail = repo.gitAuthorEmail?.takeIf { it.isNotBlank() } ?: authorEmail
+                    when (val res = gitRepo.completeMergeCommit(repo.repoId, repoDir, msg, effName, effEmail)) {
+                        is GitResult.Success -> {
+                            showConflictSheet = false
+                            onUpdateRepoMeta(repo.copy(headCommitSha = res.data))
+                            refreshStatusAndBranches()
+                            loadCommits(reset = true)
+                            onNotify("Merge completed (${res.data.take(7)})")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onAbortMerge = {
+                scope.launch {
+                    workingTreeActionBusy = true
+                    when (val res = gitRepo.abortMerge(repo.repoId, repoDir)) {
+                        is GitResult.Success -> {
+                            showConflictSheet = false
+                            refreshStatusAndBranches()
+                            loadCommits(reset = true)
+                            onNotify("Merge aborted")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onDismiss = { showConflictSheet = false },
+        )
+    }
+
+    if (showStashSheet) {
+        StashSheet(
+            stashes = stashes,
+            hasChangesToStash = !status.isClean,
+            isBusy = workingTreeActionBusy,
+            onCreateStash = { msg, includeUntracked ->
+                scope.launch {
+                    workingTreeActionBusy = true
+                    when (val res = gitRepo.createStash(repo.repoId, repoDir, msg, includeUntracked)) {
+                        is GitResult.Success -> {
+                            refreshStatusAndBranches()
+                            loadFiles(currentFolderRel)
+                            onNotify("Saved changes to stash")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onApplyStash = { index, dropAfter ->
+                scope.launch {
+                    workingTreeActionBusy = true
+                    when (val res = gitRepo.applyStash(repo.repoId, repoDir, index, dropAfter)) {
+                        is GitResult.Success -> {
+                            refreshStatusAndBranches()
+                            loadFiles(currentFolderRel)
+                            onNotify(if (dropAfter) "Popped stash@{$index}" else "Applied stash@{$index}")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onDropStash = { index ->
+                scope.launch {
+                    workingTreeActionBusy = true
+                    when (val res = gitRepo.dropStash(repo.repoId, repoDir, index)) {
+                        is GitResult.Success -> {
+                            stashes = gitRepo.listStashes(repoDir)
+                            onNotify("Dropped stash@{$index}")
+                        }
+                        is GitResult.Failure -> onNotify(res.error.message)
+                    }
+                    workingTreeActionBusy = false
+                }
+            },
+            onDismiss = { showStashSheet = false },
+        )
+    }
+
+    confirmDiscardFilePath?.let { path ->
+        AlertDialog(
+            onDismissRequest = { confirmDiscardFilePath = null },
+            title = { Text("Discard changes?") },
+            text = {
+                Text(
+                    if (path in status.untracked) "Delete untracked file \"$path\" permanently?"
+                    else "Restore \"$path\" back to the last commit? Unsaved edits will be lost.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDiscardFilePath = null
+                        scope.launch {
+                            when (val res = gitRepo.discardFile(repo.repoId, repoDir, path)) {
+                                is GitResult.Success -> {
+                                    refreshStatusAndBranches()
+                                    loadFiles(currentFolderRel)
+                                    onNotify("Discarded ${path.substringAfterLast('/')}")
+                                }
+                                is GitResult.Failure -> onNotify(res.error.message)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Discard")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscardFilePath = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmDiscardAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscardAll = false },
+            title = { Text("Discard all changes?") },
+            text = { Text("This resets all tracked files to HEAD and removes untracked files. This cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDiscardAll = false
+                        scope.launch {
+                            when (val res = gitRepo.discardAllChanges(repo.repoId, repoDir)) {
+                                is GitResult.Success -> {
+                                    refreshStatusAndBranches()
+                                    loadFiles(currentFolderRel)
+                                    onNotify("Working tree restored to HEAD")
+                                }
+                                is GitResult.Failure -> onNotify(res.error.message)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Discard all")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscardAll = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    confirmDeleteBranchItem?.let { item ->
+        val b = item.branch
+        AlertDialog(
+            onDismissRequest = { confirmDeleteBranchItem = null },
+            title = { Text(if (b.isRemote) "Delete remote branch?" else "Delete local branch?") },
+            text = {
+                Text(
+                    if (b.isRemote) "This deletes \"${b.shortName}\" on origin. Other collaborators will no longer see it."
+                    else "This deletes local branch \"${b.shortName}\" from this device. Unmerged local commits may be lost.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDeleteBranchItem = null
+                        scope.launch {
+                            val res = if (b.isRemote) {
+                                gitRepo.deleteRemoteBranch(repo.repoId, repoDir, repo.remoteUrl, b.shortName, repo.authKeyId)
+                            } else {
+                                gitRepo.deleteLocalBranch(repo.repoId, repoDir, b.shortName, force = true)
+                            }
+                            when (res) {
+                                is GitResult.Success -> {
+                                    branchMirrorStore.remove(repo.repoId, b.fullName)
+                                    refreshStatusAndBranches()
+                                    if (historyBranchRef == b.fullName) {
+                                        historyBranchRef = "refs/heads/${repo.currentBranch}"
+                                    }
+                                    onNotify("Deleted ${b.shortName}")
+                                }
+                                is GitResult.Failure -> onNotify(res.error.message)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteBranchItem = null }) { Text("Cancel") }
             },
         )
     }
@@ -1400,9 +1841,15 @@ private fun CommitGraphRowItem(
 private fun ChangesTabContent(
     repo: RepositoryEntity,
     status: WorkingTreeStatus,
+    stashCount: Int,
+    mergeInProgress: Boolean,
     commitMessage: String,
     onCommitMessageChange: (String) -> Unit,
     onScanSafConflicts: () -> Unit,
+    onOpenStash: () -> Unit,
+    onOpenConflictResolver: () -> Unit,
+    onDiscardAll: () -> Unit,
+    onDiscardFile: (String) -> Unit,
     onStageAll: () -> Unit,
     onToggleStage: (String, Boolean) -> Unit,
     onOpenDiff: (String, Boolean) -> Unit,
@@ -1416,6 +1863,96 @@ private fun ChangesTabContent(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (mergeInProgress) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (status.conflicted.isNotEmpty()) {
+                                        "${status.conflicted.size} merge conflict(s)"
+                                    } else {
+                                        "Merge ready to complete"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Text(
+                                    text = if (status.conflicted.isNotEmpty()) {
+                                        "Resolve each file or abort the merge."
+                                    } else {
+                                        "All conflicts are resolved — finish committing."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                            Button(
+                                onClick = onOpenConflictResolver,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("open_conflict_resolver_button"),
+                            ) {
+                                Text("Resolve", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenStash,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("open_stash_sheet_button"),
+                    ) {
+                        Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (stashCount > 0) "Stash ($stashCount)" else "Stash", fontSize = 12.sp)
+                    }
+                    if (!status.isClean) {
+                        OutlinedButton(
+                            onClick = onDiscardAll,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("discard_all_button"),
+                        ) {
+                            Icon(Icons.Rounded.RestoreFromTrash, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Discard all", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
             if (repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safAccessLost) {
                 item {
                     FilledTonalButton(
@@ -1466,28 +2003,34 @@ private fun ChangesTabContent(
                     }
                 }
 
+                if (status.conflicted.isNotEmpty()) {
+                    item { Text("Conflicts", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error) }
+                    items(status.conflicted, key = { "cf_$it" }) { path ->
+                        ChangeFileRow(path, "!", false, { onOpenConflictResolver() }, { onOpenConflictResolver() }, { onOpenEditor(path) }, null)
+                    }
+                }
                 if (status.staged.isNotEmpty()) {
                     item { Text("Staged", style = MaterialTheme.typography.labelLarge, color = PocketGitThemeTokens.extraColors.successAccent) }
                     items(status.staged, key = { "st_$it" }) { path ->
-                        ChangeFileRow(path, "S", true, { onToggleStage(path, true) }, { onOpenDiff(path, true) }, { onOpenEditor(path) })
+                        ChangeFileRow(path, "S", true, { onToggleStage(path, true) }, { onOpenDiff(path, true) }, { onOpenEditor(path) }, { onDiscardFile(path) })
                     }
                 }
                 if (status.modified.isNotEmpty()) {
                     item { Text("Modified", style = MaterialTheme.typography.labelLarge, color = PocketGitThemeTokens.extraColors.diffHunkAccent) }
                     items(status.modified, key = { "mod_$it" }) { path ->
-                        ChangeFileRow(path, "M", false, { onToggleStage(path, false) }, { onOpenDiff(path, false) }, { onOpenEditor(path) })
+                        ChangeFileRow(path, "M", false, { onToggleStage(path, false) }, { onOpenDiff(path, false) }, { onOpenEditor(path) }, { onDiscardFile(path) })
                     }
                 }
                 if (status.untracked.isNotEmpty()) {
                     item { Text("Untracked", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary) }
                     items(status.untracked, key = { "ut_$it" }) { path ->
-                        ChangeFileRow(path, "U", false, { onToggleStage(path, false) }, { onOpenEditor(path) }, { onOpenEditor(path) })
+                        ChangeFileRow(path, "U", false, { onToggleStage(path, false) }, { onOpenEditor(path) }, { onOpenEditor(path) }, { onDiscardFile(path) })
                     }
                 }
                 if (status.deleted.isNotEmpty()) {
                     item { Text("Deleted", style = MaterialTheme.typography.labelLarge, color = PocketGitThemeTokens.extraColors.diffRemovedAccent) }
                     items(status.deleted, key = { "del_$it" }) { path ->
-                        ChangeFileRow(path, "D", false, { onToggleStage(path, false) }, { onOpenDiff(path, false) }, {})
+                        ChangeFileRow(path, "D", false, { onToggleStage(path, false) }, { onOpenDiff(path, false) }, {}, { onDiscardFile(path) })
                     }
                 }
             }
@@ -1518,7 +2061,7 @@ private fun ChangesTabContent(
                 ) {
                     OutlinedButton(
                         onClick = { onCommit(false) },
-                        enabled = status.staged.isNotEmpty() && commitMessage.isNotBlank(),
+                        enabled = status.staged.isNotEmpty() && commitMessage.isNotBlank() && status.conflicted.isEmpty(),
                         modifier = Modifier.weight(1f).height(48.dp).testTag("commit_only_button"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
@@ -1526,7 +2069,7 @@ private fun ChangesTabContent(
                     }
                     Button(
                         onClick = { onCommit(true) },
-                        enabled = status.staged.isNotEmpty() && commitMessage.isNotBlank(),
+                        enabled = status.staged.isNotEmpty() && commitMessage.isNotBlank() && status.conflicted.isEmpty(),
                         modifier = Modifier.weight(1.2f).height(48.dp).testTag("commit_and_push_button"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
@@ -1546,6 +2089,7 @@ private fun ChangeFileRow(
     onToggleStage: () -> Unit,
     onClickDiff: () -> Unit,
     onClickEdit: () -> Unit,
+    onDiscard: (() -> Unit)?,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1556,7 +2100,7 @@ private fun ChangeFileRow(
             .clickable(onClick = onClickDiff),
     ) {
         Row(
-            modifier = Modifier.padding(start = 4.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Checkbox(checked = staged, onCheckedChange = { onToggleStage() })
@@ -1589,7 +2133,20 @@ private fun ChangeFileRow(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
             if (badge != "D") {
-                TextButton(onClick = onClickEdit) { Text("Edit") }
+                TextButton(onClick = onClickEdit, modifier = Modifier.height(48.dp)) { Text("Edit") }
+            }
+            if (onDiscard != null) {
+                IconButton(
+                    onClick = onDiscard,
+                    modifier = Modifier.testTag("discard_file_$path"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Discard $path",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }
@@ -1599,45 +2156,73 @@ private fun ChangeFileRow(
 private fun FilesTabContent(
     currentFolderRel: String,
     entries: List<RepoFileEntry>,
+    searchQuery: String,
+    searchResults: List<RepoFileEntry>,
+    onSearchQueryChange: (String) -> Unit,
     onNavigateFolder: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isSearching = searchQuery.isNotBlank()
+    val shownEntries = if (isSearching) searchResults else entries
+
     Column(modifier = modifier.fillMaxWidth()) {
-        // Breadcrumbs
-        Row(
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            placeholder = { Text("Search all files & folders…", fontSize = 13.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { onSearchQueryChange("") }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                    }
+                }
+            } else null,
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = "root",
-                fontFamily = JetBrainsMonoFontFamily,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .testTag("files_search_input"),
+        )
+
+        if (!isSearching) {
+            // Breadcrumbs
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onNavigateFolder("") }
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
-            if (currentFolderRel.isNotEmpty()) {
-                val parts = currentFolderRel.split('/')
-                parts.forEachIndexed { idx, seg ->
-                    Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    val target = parts.take(idx + 1).joinToString("/")
-                    Text(
-                        text = seg,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (idx == parts.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onNavigateFolder(target) }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "root",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onNavigateFolder("") }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                if (currentFolderRel.isNotEmpty()) {
+                    val parts = currentFolderRel.split('/')
+                    parts.forEachIndexed { idx, seg ->
+                        Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val target = parts.take(idx + 1).joinToString("/")
+                        Text(
+                            text = seg,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (idx == parts.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onNavigateFolder(target) }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1647,7 +2232,7 @@ private fun FilesTabContent(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (currentFolderRel.isNotEmpty()) {
+            if (!isSearching && currentFolderRel.isNotEmpty()) {
                 item {
                     Row(
                         modifier = Modifier
@@ -1667,7 +2252,17 @@ private fun FilesTabContent(
                     }
                 }
             }
-            items(entries, key = { it.relativePath }) { entry ->
+            if (isSearching && shownEntries.isEmpty()) {
+                item {
+                    Text(
+                        text = "No files matching \"$searchQuery\"",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(20.dp),
+                    )
+                }
+            }
+            items(shownEntries, key = { it.relativePath }) { entry ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1687,14 +2282,25 @@ private fun FilesTabContent(
                         tint = if (entry.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
                     )
-                    Text(
-                        text = entry.name,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = entry.name,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isSearching && entry.relativePath.contains('/')) {
+                            Text(
+                                text = entry.relativePath.substringBeforeLast('/'),
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     if (!entry.isDirectory) {
                         Text(
                             text = TimeFormatter.formatBytes(entry.sizeBytes),

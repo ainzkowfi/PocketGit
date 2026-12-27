@@ -104,6 +104,8 @@ data class BranchOverviewItem(
 data class BranchExportResult(
     val folderDisplayPath: String,
     val filesExported: Int,
+    val subfolderName: String = "",
+    val syncedCommitSha: String = "",
 )
 
 enum class PullRequestState {
@@ -185,6 +187,23 @@ data class PullOutcome(
     val changedPaths: List<String>,
     val commitsPulled: Int,
     val upToDate: Boolean,
+    val merged: Boolean = false,
+    val hasConflicts: Boolean = false,
+    val conflictedPaths: List<String> = emptyList(),
+)
+
+enum class ConflictResolution {
+    OURS,
+    THEIRS,
+}
+
+data class StashEntry(
+    val index: Int,
+    val refName: String,
+    val sha: String,
+    val shortMessage: String,
+    val authorName: String,
+    val timeEpochMs: Long,
 )
 
 data class PushOutcome(

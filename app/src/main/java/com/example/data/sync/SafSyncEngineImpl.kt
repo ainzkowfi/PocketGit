@@ -37,6 +37,7 @@ private data class SafDocEntry(
 class SafSyncEngineImpl(
     private val context: Context,
     private val baselineDao: FileBaselineDao,
+    private val branchMirrorStore: BranchMirrorStore? = null,
 ) {
     private val resolver: ContentResolver get() = context.contentResolver
 
@@ -141,8 +142,53 @@ class SafSyncEngineImpl(
     }
 
     /**
-     * Exports the tracked files of a specific Git branch straight from its commit tree into
-     * `<parentTreeUri>/<sanitized-branch-name>/` without modifying the working tree or cloning duplicates.
+     * Ensures a child directory exists under [parentTreeUri] and returns `(childDocId, displayPath)`.
+     * Always operates strictly through [parentTreeUri] (where Android's persistable grant lives)
+     * rather than constructing a new unpermitted child tree URI.
+     */
+    suspend fun ensureChildDirDocId(
+        parentTreeUri: Uri,
+        rawFolderName: String,
+    ): GitResult<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val folderName = sanitizeFolderName(rawFolderName)
+            ?: return@withContext GitResult.Failure(
+                GitError.SafPermissionLost("Invalid branch folder name: \"$rawFolderName\"."),
+            )
+        try {
+            val parentDocId = DocumentsContract.getTreeDocumentId(parentTreeUri)
+            val parentName = resolveTreeDisplayName(parentTreeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, parentDocId)
+
+            val existingChild = queryChildren(parentTreeUri, parentDocId).values
+                .firstOrNull { it.isDirectory && it.name.equals(folderName, ignoreCase = true) }
+
+            val childDocId = if (existingChild != null) {
+                existingChild.documentId
+            } else {
+                val createdUri = DocumentsContract.createDocument(
+                    resolver,
+                    parentDocUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    folderName,
+                ) ?: return@withContext GitResult.Failure(
+                    GitError.SafPermissionLost("Android couldn't create \"$folderName\" inside $parentName. Try picking a regular folder in Downloads or Documents."),
+                )
+                DocumentsContract.getDocumentId(createdUri)
+            }
+            GitResult.Success(childDocId to "$parentName / $folderName")
+        } catch (se: SecurityException) {
+            GitResult.Failure(GitError.SafPermissionLost("Folder write permission expired. Tap Change to re-pick your parent folder."))
+        } catch (t: Throwable) {
+            GitResult.Failure(
+                GitError.SafPermissionLost("Couldn't access \"$folderName\": ${t.message ?: "check folder permissions."}"),
+            )
+        }
+    }
+
+    /**
+     * Exports (or updates) the tracked files of a specific Git branch straight from its commit tree
+     * into `<parentTreeUri>/<sanitized-branch-name>/` strictly through [parentTreeUri] so Android's
+     * persisted URI grant works reliably on all API levels.
      */
     suspend fun exportBranchTreeToSaf(
         repoDir: File,
@@ -153,25 +199,24 @@ class SafSyncEngineImpl(
         onProgress: (GitProgress) -> Unit = {},
     ): GitResult<BranchExportResult> = withContext(Dispatchers.IO) {
         val folderName = sanitizeFolderName(branchShortName.replace('/', '-')) ?: "branch"
-        val subResult = createSubfolderTreeUri(parentTreeUri, folderName)
-        val (branchTreeUri, displayPath) = when (subResult) {
-            is GitResult.Success -> subResult.data
-            is GitResult.Failure -> return@withContext subResult
+        val dirResult = ensureChildDirDocId(parentTreeUri, folderName)
+        val (branchRootDocId, displayPath) = when (dirResult) {
+            is GitResult.Success -> dirResult.data
+            is GitResult.Failure -> return@withContext dirResult
         }
 
         try {
-            val rootDocId = DocumentsContract.getTreeDocumentId(branchTreeUri)
-            val dirCache = mutableMapOf("" to rootDocId)
+            // Crucial: keep using parentTreeUri with branchRootDocId as root of dirCache!
+            val dirCache = mutableMapOf("" to branchRootDocId)
             val childrenCache = mutableMapOf<String, MutableMap<String, SafDocEntry>>()
 
             Git.open(repoDir).use { git ->
                 val repo = git.repository
                 val branchObjId = repo.resolve(branchFullName)
-                    ?: return@withContext GitResult.Failure(GitError.Validation("Branch \"$branchShortName\" not found locally."))
+                    ?: return@withContext GitResult.Failure(GitError.Validation("Branch \"$branchShortName\" not found locally. Fetch it first."))
 
                 RevWalk(repo).use { rw ->
                     val commit = rw.parseCommit(branchObjId)
-                    // First pass: collect file entries so we can show accurate progress
                     val entries = mutableListOf<Pair<String, org.eclipse.jgit.lib.ObjectId>>()
                     TreeWalk(repo).use { tw ->
                         tw.addTree(commit.tree)
@@ -191,7 +236,7 @@ class SafSyncEngineImpl(
                         if (idx % 10 == 0 || idx == entries.lastIndex) {
                             onProgress(
                                 GitProgress(
-                                    taskTitle = "Exporting $branchShortName",
+                                    taskTitle = "Mirroring $branchShortName",
                                     completed = idx + 1,
                                     total = entries.size,
                                     fraction = (idx + 1).toFloat() / total.toFloat(),
@@ -202,17 +247,17 @@ class SafSyncEngineImpl(
 
                         val parentRel = rel.substringBeforeLast('/', "")
                         val fileName = rel.substringAfterLast('/')
-                        val parentDocId = ensureDirDocId(branchTreeUri, parentRel, dirCache, childrenCache)
-                        val siblings = childrenCache.getOrPut(parentRel) { queryChildren(branchTreeUri, parentDocId) }
+                        val parentDocId = ensureDirDocId(parentTreeUri, parentRel, dirCache, childrenCache)
+                        val siblings = childrenCache.getOrPut(parentRel) { queryChildren(parentTreeUri, parentDocId) }
                         val existing = siblings[fileName]
                         val loader = repo.open(blobId)
 
                         val targetUri: Uri = if (existing != null && !existing.isDirectory) {
-                            DocumentsContract.buildDocumentUriUsingTree(branchTreeUri, existing.documentId)
+                            DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, existing.documentId)
                         } else {
                             val ext = fileName.substringAfterLast('.', "").lowercase()
                             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(branchTreeUri, parentDocId)
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, parentDocId)
                             val created = DocumentsContract.createDocument(resolver, parentUri, mime, fileName)
                                 ?: error("Unable to create $rel")
                             val newId = DocumentsContract.getDocumentId(created)
@@ -226,13 +271,20 @@ class SafSyncEngineImpl(
                         exported++
                     }
 
-                    GitResult.Success(BranchExportResult(folderDisplayPath = displayPath, filesExported = exported))
+                    GitResult.Success(
+                        BranchExportResult(
+                            folderDisplayPath = displayPath,
+                            filesExported = exported,
+                            subfolderName = folderName,
+                            syncedCommitSha = commit.name,
+                        ),
+                    )
                 }
             }
         } catch (se: SecurityException) {
-            GitResult.Failure(GitError.SafPermissionLost("Folder access was revoked. Please pick a folder again."))
+            GitResult.Failure(GitError.SafPermissionLost("Folder access was revoked. Tap Change to re-pick your parent folder."))
         } catch (t: Throwable) {
-            GitResult.Failure(GitError.Unknown(SecurityUtils.scrubTokens(t.message ?: "Branch export failed.")))
+            GitResult.Failure(GitError.Unknown(SecurityUtils.scrubTokens(t.message ?: "Branch mirror failed.")))
         }
     }
 
@@ -264,7 +316,8 @@ class SafSyncEngineImpl(
 
             onProgress(GitProgress("Scanning mirror folder…", fraction = null))
             val externalFiles = mutableMapOf<String, SafDocEntry>()
-            walkSaf(treeUri, rootDocId, "", externalFiles)
+            val ignoredBranchDirs = branchMirrorStore?.subfolderNamesForRepo(repoId).orEmpty()
+            walkSaf(treeUri, rootDocId, "", externalFiles, ignoredBranchDirs)
 
             val baselines = baselineDao.getForRepo(repoId).associateBy { it.relativePath }
             val allPaths = (internalFiles.keys + externalFiles.keys + baselines.keys)
@@ -602,13 +655,15 @@ class SafSyncEngineImpl(
         dirDocId: String,
         prefix: String,
         out: MutableMap<String, SafDocEntry>,
+        ignoredRootDirs: Set<String> = emptySet(),
     ) {
         val children = queryChildren(treeUri, dirDocId)
         for (entry in children.values) {
             if (entry.name.equals(".git", ignoreCase = true)) continue
+            if (prefix.isEmpty() && entry.isDirectory && entry.name.lowercase() in ignoredRootDirs) continue
             val rel = if (prefix.isEmpty()) entry.name else "$prefix/${entry.name}"
             if (entry.isDirectory) {
-                walkSaf(treeUri, entry.documentId, rel, out)
+                walkSaf(treeUri, entry.documentId, rel, out, ignoredRootDirs)
             } else if (!shouldIgnore(rel)) {
                 out[rel] = entry
             }

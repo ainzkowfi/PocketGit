@@ -394,6 +394,7 @@ fun PocketGitRoot(container: AppContainer) {
                                         authorEmail = preferences.authorEmail,
                                         gitRepo = container.gitRepository,
                                         safSyncEngine = container.safSyncEngine,
+                                        branchMirrorStore = container.branchMirrorStore,
                                         apiClient = container.remoteApiClient,
                                         credentialVault = container.credentialVault,
                                         initialTab = screen.initialTab,
@@ -532,7 +533,12 @@ fun PocketGitRoot(container: AppContainer) {
                                             relinkPicker.launch(null)
                                         },
                                         onViewLogs = { logsDialogRepo = it },
-                                        onDeleteRepo = { repo -> scope.launch { container.jobCoordinator.deleteRepo(repo) } },
+                                        onDeleteRepo = { repo ->
+                                            scope.launch {
+                                                container.branchMirrorStore.removeForRepo(repo.repoId)
+                                                container.jobCoordinator.deleteRepo(repo)
+                                            }
+                                        },
                                         onOpenCloneSheet = { cloneSheetPrefill = ClonePrefill() },
                                         onOpenBrowser = { topTab = 1 },
                                         onFixAuth = { topTab = 2 },

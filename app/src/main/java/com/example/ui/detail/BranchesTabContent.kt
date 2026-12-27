@@ -20,20 +20,32 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.common.TimeFormatter
+import com.example.data.sync.BranchMirrorLink
 import com.example.domain.model.BranchOverviewItem
 import com.example.domain.model.GitProgress
 import com.example.ui.components.CircularWavyBadge
@@ -55,17 +68,22 @@ import com.example.ui.theme.PocketGitThemeTokens
 @Composable
 fun BranchesTabContent(
     items: List<BranchOverviewItem>,
+    mirrorLinks: Map<String, BranchMirrorLink>,
     loading: Boolean,
     fetchingBranches: Boolean,
     mirrorFolderName: String?,
     hasLinkedMirror: Boolean,
     exportingBranchFullName: String?,
+    syncingAllMirrors: Boolean,
     exportProgress: GitProgress?,
     onFetchAllBranches: () -> Unit,
     onCreateBranch: () -> Unit,
     onViewBranchHistory: (BranchOverviewItem) -> Unit,
     onCheckoutBranch: (BranchOverviewItem) -> Unit,
-    onExportBranchFolder: (BranchOverviewItem) -> Unit,
+    onFetchAndMirrorBranch: (BranchOverviewItem) -> Unit,
+    onSyncAllMirrors: () -> Unit,
+    onUnlinkBranchMirror: (BranchOverviewItem) -> Unit,
+    onDeleteBranch: (BranchOverviewItem) -> Unit,
     onPickMirrorParent: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -74,8 +92,19 @@ fun BranchesTabContent(
         return
     }
 
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredItems = remember(items, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) items
+        else items.filter { item ->
+            item.branch.shortName.lowercase().contains(q) ||
+                item.latestCommit?.shortMessage?.lowercase()?.contains(q) == true ||
+                item.latestCommit?.authorName?.lowercase()?.contains(q) == true
+        }
+    }
     val localCount = items.count { !it.branch.isRemote }
     val remoteCount = items.count { it.branch.isRemote }
+    val anyWorkRunning = exportingBranchFullName != null || syncingAllMirrors
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -111,7 +140,7 @@ fun BranchesTabContent(
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             }
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (fetchingBranches) "Fetching…" else "Fetch")
+                            Text(if (fetchingBranches) "Fetching…" else "Fetch all")
                         }
                         FilledTonalButton(
                             onClick = onCreateBranch,
@@ -127,7 +156,7 @@ fun BranchesTabContent(
                     }
                 }
 
-                // Parent export folder hint banner
+                // Clear, single-sentence mental model rule
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -146,16 +175,24 @@ fun BranchesTabContent(
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
-                        Text(
-                            text = if (hasLinkedMirror) {
-                                "Branch exports create subfolders inside ${mirrorFolderName ?: "your mirror folder"} without switching HEAD."
-                            } else {
-                                "Pick a parent folder once to export any branch into its own subfolder for side-by-side testing."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (hasLinkedMirror) {
+                                    "Parent folder: ${mirrorFolderName ?: "Selected folder"}"
+                                } else {
+                                    "No parent folder picked yet"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Each branch gets its own subfolder — switching branches never overwrites another branch's files.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         TextButton(
                             onClick = onPickMirrorParent,
                             modifier = Modifier.height(48.dp),
@@ -164,22 +201,71 @@ fun BranchesTabContent(
                         }
                     }
                 }
+
+                // One-tap Sync all mirrored branch folders
+                if (mirrorLinks.isNotEmpty()) {
+                    FilledTonalButton(
+                        onClick = onSyncAllMirrors,
+                        enabled = !anyWorkRunning,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("branches_sync_all_mirrors_button"),
+                    ) {
+                        if (syncingAllMirrors) {
+                            CircularWavyBadge(size = 16.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(exportProgress?.taskTitle ?: "Syncing mirrored branches…")
+                        } else {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sync all mirrored folders (${mirrorLinks.size})")
+                        }
+                    }
+                }
+
+                // Fast branch search bar
+                if (items.size > 1) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search branches or latest commit…", fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("branches_search_input"),
+                    )
+                }
             }
         }
 
-        items(items, key = { it.branch.fullName }) { item ->
+        items(filteredItems, key = { it.branch.fullName }) { item ->
+            val link = mirrorLinks[item.branch.fullName]
             BranchOverviewCard(
                 item = item,
-                isExporting = exportingBranchFullName == item.branch.fullName,
-                anyExportRunning = exportingBranchFullName != null,
-                exportProgress = if (exportingBranchFullName == item.branch.fullName) exportProgress else null,
+                mirrorLink = link,
+                isWorking = exportingBranchFullName == item.branch.fullName,
+                anyWorkRunning = anyWorkRunning,
+                workProgress = if (exportingBranchFullName == item.branch.fullName) exportProgress else null,
                 onViewHistory = { onViewBranchHistory(item) },
                 onCheckout = { onCheckoutBranch(item) },
-                onExportFolder = { onExportBranchFolder(item) },
+                onFetchAndMirror = { onFetchAndMirrorBranch(item) },
+                onUnlinkMirror = { onUnlinkBranchMirror(item) },
+                onDeleteBranch = { onDeleteBranch(item) },
             )
         }
 
-        if (items.isEmpty()) {
+        if (filteredItems.isEmpty()) {
             item(key = "branches_empty") {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -187,7 +273,11 @@ fun BranchesTabContent(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "No branches found yet. Tap Fetch to discover remote branches.",
+                        text = if (searchQuery.isNotBlank()) {
+                            "No branches matching \"$searchQuery\"."
+                        } else {
+                            "No branches found yet. Tap Fetch all to discover remote branches."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(20.dp),
@@ -201,15 +291,22 @@ fun BranchesTabContent(
 @Composable
 private fun BranchOverviewCard(
     item: BranchOverviewItem,
-    isExporting: Boolean,
-    anyExportRunning: Boolean,
-    exportProgress: GitProgress?,
+    mirrorLink: BranchMirrorLink?,
+    isWorking: Boolean,
+    anyWorkRunning: Boolean,
+    workProgress: GitProgress?,
     onViewHistory: () -> Unit,
     onCheckout: () -> Unit,
-    onExportFolder: () -> Unit,
+    onFetchAndMirror: () -> Unit,
+    onUnlinkMirror: () -> Unit,
+    onDeleteBranch: () -> Unit,
 ) {
     val extra = PocketGitThemeTokens.extraColors
     val b = item.branch
+    val isUpToDate = mirrorLink != null &&
+        mirrorLink.lastSyncedCommitSha == b.headSha &&
+        item.behindCount == 0
+    val needsMirrorUpdate = mirrorLink != null && !isUpToDate
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -282,12 +379,19 @@ private fun BranchOverviewCard(
                 }
             }
 
-            // Ahead / Behind / Unique vs base counts
-            if (item.behindCount > 0 || item.aheadCount > 0 || item.uniqueCommitsVsBase > 0) {
+            // Ahead / Behind / Unique / Mirror status pills
+            if (item.behindCount > 0 || item.aheadCount > 0 || item.uniqueCommitsVsBase > 0 || mirrorLink != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (mirrorLink != null) {
+                        StatusBadge(
+                            text = if (isUpToDate) "Synced" else "Update ready",
+                            container = if (isUpToDate) extra.successBg else extra.diffHunkBg,
+                            content = if (isUpToDate) extra.successAccent else extra.diffHunkAccent,
+                        )
+                    }
                     if (item.behindCount > 0) {
                         Row(
                             modifier = Modifier
@@ -327,6 +431,55 @@ private fun BranchOverviewCard(
                             text = "+${item.uniqueCommitsVsBase} unique",
                             container = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
                             content = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
+
+            // Isolated branch folder status row (when mirrored)
+            if (mirrorLink != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = if (isUpToDate) extra.successAccent else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = mirrorLink.displayPath,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${mirrorLink.filesCount} files · ${TimeFormatter.timestampWithGap(mirrorLink.lastSyncedEpochMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(
+                        onClick = onUnlinkMirror,
+                        enabled = !anyWorkRunning,
+                        modifier = Modifier.testTag("branch_unlink_${b.shortName}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LinkOff,
+                            contentDescription = "Unlink branch folder",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -383,25 +536,70 @@ private fun BranchOverviewCard(
                 }
             }
 
-            if (isExporting && exportProgress != null) {
+            if (isWorking && workProgress != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "${exportProgress.taskTitle}${exportProgress.detail?.let { " · $it" }.orEmpty()}",
+                        text = "${workProgress.taskTitle}${workProgress.detail?.let { " · $it" }.orEmpty()}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    WavySyncProgressBar(fraction = exportProgress.fraction)
+                    WavySyncProgressBar(fraction = workProgress.fraction)
                 }
             }
 
-            // Actions row
+            // Clear primary action + History + Switch/Track
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (needsMirrorUpdate) {
+                    Button(
+                        onClick = onFetchAndMirror,
+                        enabled = !anyWorkRunning,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("branch_export_${b.shortName}"),
+                    ) {
+                        if (isWorking) CircularWavyBadge(size = 14.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        else Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(if (isWorking) "Updating…" else "Fetch & Update", fontSize = 12.sp, maxLines = 1)
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onFetchAndMirror,
+                        enabled = !anyWorkRunning,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("branch_export_${b.shortName}"),
+                    ) {
+                        if (isWorking) {
+                            CircularWavyBadge(size = 14.dp)
+                        } else {
+                            Icon(
+                                imageVector = if (mirrorLink == null) Icons.Rounded.CreateNewFolder else Icons.Rounded.Sync,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = when {
+                                isWorking -> "Syncing…"
+                                mirrorLink == null -> "Mirror folder"
+                                else -> "Re-sync"
+                            },
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
                 OutlinedButton(
                     onClick = onViewHistory,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -413,27 +611,12 @@ private fun BranchOverviewCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("History", fontSize = 12.sp, maxLines = 1)
                 }
-                FilledTonalButton(
-                    onClick = onExportFolder,
-                    enabled = !anyExportRunning,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("branch_export_${b.shortName}"),
-                ) {
-                    if (isExporting) {
-                        CircularWavyBadge(size = 14.dp)
-                    } else {
-                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(if (isExporting) "Exporting…" else "Export folder", fontSize = 12.sp, maxLines = 1)
-                }
+
                 if (!b.isCurrent) {
                     Spacer(modifier = Modifier.weight(1f))
                     TextButton(
                         onClick = onCheckout,
-                        enabled = !anyExportRunning,
+                        enabled = !anyWorkRunning,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         modifier = Modifier
@@ -441,6 +624,18 @@ private fun BranchOverviewCard(
                             .testTag("branch_checkout_${b.shortName}"),
                     ) {
                         Text(if (b.isRemote) "Track" else "Switch", fontSize = 12.sp, maxLines = 1)
+                    }
+                    IconButton(
+                        onClick = onDeleteBranch,
+                        enabled = !anyWorkRunning,
+                        modifier = Modifier.testTag("branch_delete_${b.shortName}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete ${b.shortName}",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

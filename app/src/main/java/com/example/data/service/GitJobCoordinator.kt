@@ -215,7 +215,7 @@ class GitJobCoordinator(
         val startMs = System.currentTimeMillis()
         val job = scope.launch {
             updateRunning(repo.repoId, repo.displayName, JobOperation.PULL, "Pulling changes…", null, null)
-            val res = gitRepo.pullFastForward(
+            val res = gitRepo.pullWithMergeFallback(
                 repoId = repo.repoId,
                 repoDir = File(repo.localPath),
                 remoteUrl = repo.remoteUrl,
@@ -230,7 +230,7 @@ class GitJobCoordinator(
                     val ab = gitRepo.getAheadBehind(File(repo.localPath))
                     var safSynced = 0
                     var safLost = repo.safAccessLost
-                    if (!outcome.upToDate && repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safTreeUri.isNullOrBlank()) {
+                    if (!outcome.hasConflicts && !outcome.upToDate && repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safTreeUri.isNullOrBlank()) {
                         updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Syncing updated files…", null, null)
                         when (val exp = safSyncEngine.exportSpecificPaths(
                             repo.repoId,
@@ -256,15 +256,21 @@ class GitJobCoordinator(
                             behindCount = ab.behind,
                             changedFilesCount = statusCount,
                             safAccessLost = safLost,
-                            lastSyncedCommitSha = if (!safLost && repo.safTreeUri != null && !outcome.upToDate) outcome.newHeadSha else repo.lastSyncedCommitSha,
+                            lastSyncedCommitSha = if (!outcome.hasConflicts && !safLost && repo.safTreeUri != null && !outcome.upToDate) outcome.newHeadSha else repo.lastSyncedCommitSha,
                             lastFetchedEpochMs = System.currentTimeMillis(),
                         ),
                     )
-                    val summary = if (outcome.upToDate) {
-                        "Already up to date"
-                    } else {
-                        val filePart = if (safSynced > 0) " · $safSynced files mirrored" else ""
-                        "Pulled ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
+                    val summary = when {
+                        outcome.hasConflicts -> "${outcome.conflictedPaths.size} merge conflict(s) — open Changes to resolve"
+                        outcome.upToDate -> "Already up to date"
+                        outcome.merged -> {
+                            val filePart = if (safSynced > 0) " · $safSynced files mirrored" else ""
+                            "Merged ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
+                        }
+                        else -> {
+                            val filePart = if (safSynced > 0) " · $safSynced files mirrored" else ""
+                            "Pulled ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
+                        }
                     }
                     log(repo.repoId, "PULL", "SUCCESS", summary, outcome.oldHeadSha, outcome.newHeadSha, outcome.changedPaths.size, System.currentTimeMillis() - startMs)
                     setJobState(repo.repoId, RepoJobState.Succeeded(repo.repoId, summary))
