@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -84,6 +86,7 @@ import com.example.domain.git.GraphNodeRow
 import com.example.domain.model.BranchInfo
 import com.example.domain.model.CommitItem
 import com.example.domain.model.GitResult
+import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoFileEntry
 import com.example.domain.model.RepoJobState
 import com.example.domain.model.WorkingTreeStatus
@@ -136,6 +139,7 @@ fun RepoDetailScreen(
     var commitMessage by remember { mutableStateOf("") }
     var currentFolderRel by remember { mutableStateOf("") }
     var fileEntries by remember { mutableStateOf<List<RepoFileEntry>>(emptyList()) }
+    var incomingInfo by remember { mutableStateOf<IncomingUpdatesInfo?>(null) }
 
     val bookmarkedShas = remember(bookmarks) { bookmarks.map { it.commitSha }.toSet() }
     val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
@@ -185,10 +189,15 @@ fun RepoDetailScreen(
         }
     }
 
-    LaunchedEffect(repo.repoId, repo.headCommitSha, jobState is RepoJobState.Succeeded) {
+    LaunchedEffect(repo.repoId, repo.headCommitSha, repo.behindCount, jobState is RepoJobState.Succeeded) {
         loadCommits(reset = true)
         refreshStatusAndBranches()
         loadFiles(currentFolderRel)
+        incomingInfo = if (repo.behindCount > 0) {
+            (gitRepo.getIncomingUpdates(repoDir) as? GitResult.Success)?.data
+        } else {
+            null
+        }
     }
 
     LaunchedEffect(currentFolderRel) {
@@ -315,6 +324,18 @@ fun RepoDetailScreen(
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(start = 8.dp, end = 12.dp, bottom = 24.dp),
                     ) {
+                        val incoming = incomingInfo
+                        if (incoming != null && incoming.commits.isNotEmpty()) {
+                            item(key = "incoming_updates_card") {
+                                IncomingUpdatesCard(
+                                    info = incoming,
+                                    isPulling = isRunning,
+                                    onPull = onPull,
+                                    onInspectCommit = onOpenCommitDiff,
+                                    modifier = Modifier.padding(start = 8.dp, end = 4.dp, bottom = 10.dp),
+                                )
+                            }
+                        }
                         items(graphRows, key = { it.commit.sha }) { row ->
                             CommitGraphRowItem(
                                 row = row,
@@ -428,6 +449,185 @@ fun RepoDetailScreen(
                 TextButton(onClick = { showCreateBranchDialog = false }) { Text("Cancel") }
             },
         )
+    }
+}
+
+@Composable
+private fun IncomingUpdatesCard(
+    info: IncomingUpdatesInfo,
+    isPulling: Boolean,
+    onPull: () -> Unit,
+    onInspectCommit: (CommitItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val extra = PocketGitThemeTokens.extraColors
+    var showFiles by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = extra.diffHunkBg.copy(alpha = 0.72f),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, extra.diffHunkAccent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+            .testTag("detail_incoming_updates_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.ArrowDownward, null, tint = extra.diffHunkAccent, modifier = Modifier.size(18.dp))
+                    Column {
+                        Text(
+                            text = "Updates on ${info.remoteBranchName.ifBlank { "remote" }}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = extra.diffHunkAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = buildString {
+                                append("${info.commits.size} ${if (info.commits.size == 1) "commit" else "commits"}")
+                                if (info.changedFiles.isNotEmpty()) {
+                                    append(" · ${info.changedFiles.size} ${if (info.changedFiles.size == 1) "file" else "files"} changed")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Button(
+                    onClick = onPull,
+                    enabled = !isPulling,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(48.dp),
+                ) {
+                    if (isPulling) CircularWavyBadge(size = 16.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    else {
+                        Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Pull")
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                info.commits.forEach { commit ->
+                    val description = commit.fullMessage
+                        .removePrefix(commit.shortMessage)
+                        .trim()
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onInspectCommit(commit) },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ShaBadge(sha = commit.shortSha)
+                                Text(
+                                    text = commit.shortMessage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (description.isNotBlank()) {
+                                Text(
+                                    text = description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${commit.authorName} · ${TimeFormatter.relative(commit.commitTimeEpochMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                )
+                                Text(
+                                    text = "View diff →",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (info.changedFiles.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showFiles = !showFiles }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Changed files (${info.changedFiles.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(
+                            imageVector = if (showFiles) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = if (showFiles) "Hide changed files" else "Show changed files",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (showFiles) {
+                        info.changedFiles.take(15).forEach { path ->
+                            Text(
+                                text = "• $path",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (info.changedFiles.size > 15) {
+                            Text(
+                                text = "+${info.changedFiles.size - 15} more files",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -61,6 +61,81 @@ class SafSyncEngineImpl(
         }
     }
 
+    /**
+     * Sanitizes a single directory name for safe creation inside a SAF parent directory.
+     */
+    fun sanitizeFolderName(raw: String): String? {
+        val cleaned = raw.trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .trim('.', ' ')
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.equals(".git", ignoreCase = true)) {
+            return null
+        }
+        return cleaned.take(80)
+    }
+
+    /**
+     * Creates (or reuses if already present) a child directory inside [parentTreeUri],
+     * verifies read/write child queries work, and returns `(childTreeUri, displayPath)`.
+     */
+    suspend fun createSubfolderTreeUri(
+        parentTreeUri: Uri,
+        rawFolderName: String,
+    ): GitResult<Pair<Uri, String>> = withContext(Dispatchers.IO) {
+        val folderName = sanitizeFolderName(rawFolderName)
+            ?: return@withContext GitResult.Failure(
+                GitError.SafPermissionLost("Enter a valid folder name (avoid slashes, dots, or .git)."),
+            )
+        try {
+            val parentDocId = DocumentsContract.getTreeDocumentId(parentTreeUri)
+            val parentName = resolveTreeDisplayName(parentTreeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, parentDocId)
+
+            // Reuse existing matching directory if present; otherwise create it
+            val existingChild = queryChildren(parentTreeUri, parentDocId).values
+                .firstOrNull { it.isDirectory && it.name.equals(folderName, ignoreCase = true) }
+
+            val childDocId = if (existingChild != null) {
+                existingChild.documentId
+            } else {
+                val createdUri = DocumentsContract.createDocument(
+                    resolver,
+                    parentDocUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    folderName,
+                ) ?: return@withContext GitResult.Failure(
+                    GitError.SafPermissionLost("Android couldn't create \"$folderName\" inside $parentName."),
+                )
+                DocumentsContract.getDocumentId(createdUri)
+            }
+
+            val authority = parentTreeUri.authority
+                ?: return@withContext GitResult.Failure(GitError.SafPermissionLost("Unsupported storage provider."))
+            val childTreeUri = DocumentsContract.buildTreeDocumentUri(authority, childDocId)
+
+            // Verify the provider allows listing children using this subfolder tree URI
+            val verifyUri = DocumentsContract.buildChildDocumentsUriUsingTree(childTreeUri, childDocId)
+            resolver.query(
+                verifyUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null,
+            )?.use { /* readable */ }
+                ?: return@withContext GitResult.Failure(
+                    GitError.SafPermissionLost("This storage provider didn't grant subfolder access. Use the \"New folder\" button inside Android's picker instead."),
+                )
+
+            GitResult.Success(childTreeUri to "$parentName / $folderName")
+        } catch (t: Throwable) {
+            GitResult.Failure(
+                GitError.SafPermissionLost(
+                    "Couldn't create \"$folderName\": ${t.message ?: "use the picker's New folder button."}",
+                ),
+            )
+        }
+    }
+
     private fun shouldIgnore(relativePath: String): Boolean {
         if (SecurityUtils.isInsideGitDir(relativePath)) return true
         val fileName = relativePath.substringAfterLast('/')

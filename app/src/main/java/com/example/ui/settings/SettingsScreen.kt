@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -91,6 +92,7 @@ fun SettingsScreen(
     updateManager: AppUpdateManager,
     updateState: AppUpdateState,
     onOpenUpdateSheet: () -> Unit,
+    onOpenSetupGuide: () -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -100,9 +102,6 @@ fun SettingsScreen(
 
     var authorName by remember(preferences.authorName) { mutableStateOf(preferences.authorName) }
     var authorEmail by remember(preferences.authorEmail) { mutableStateOf(preferences.authorEmail) }
-    var updateRepoText by remember(preferences.updateRepoOverride) {
-        mutableStateOf(preferences.updateRepoOverride.ifBlank { BuildConfig.GITHUB_UPDATE_REPO })
-    }
     var showAddToken by remember { mutableStateOf(false) }
     var storageBytes by remember { mutableLongStateOf(0L) }
 
@@ -166,7 +165,10 @@ fun SettingsScreen(
 
             // Encrypted PAT Vault
             item {
-                SettingsSectionCard(icon = Icons.Rounded.Key, title = "Encrypted Token Vault") {
+                SettingsSectionCard(
+                    icon = Icons.Rounded.Key,
+                    title = if (credentials.isEmpty()) "Encrypted Token Vault" else "Encrypted Token Vault (${credentials.size})",
+                ) {
                     Text(
                         "Personal Access Tokens are encrypted locally with Android Keystore (AES-256-GCM) and never stored inside URLs or backups.",
                         style = MaterialTheme.typography.bodySmall,
@@ -174,7 +176,7 @@ fun SettingsScreen(
                     )
                     if (credentials.isEmpty()) {
                         Text(
-                            "No tokens saved yet.",
+                            "No tokens saved yet. Add one below, during setup, or on Browse Remotes.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -191,7 +193,7 @@ fun SettingsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(cred.label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        "${cred.host} · ${cred.maskedSuffix}",
+                                        "${cred.providerType.displayName} · ${cred.host} · ${cred.maskedSuffix}",
                                         fontFamily = JetBrainsMonoFontFamily,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -210,14 +212,25 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    Button(
-                        onClick = { showAddToken = true },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("settings_add_token_button"),
-                    ) {
-                        Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add PAT")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showAddToken = true },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("settings_add_token_button"),
+                        ) {
+                            Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add PAT")
+                        }
+                        Button(
+                            onClick = onOpenSetupGuide,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("settings_open_setup_button"),
+                        ) {
+                            Icon(Icons.Rounded.VerifiedUser, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Setup Guide")
+                        }
                     }
                 }
             }
@@ -258,7 +271,7 @@ fun SettingsScreen(
                                     vault.updateAppUpdateSettings(
                                         enabled,
                                         preferences.updateCheckIntervalMinutes,
-                                        updateRepoText,
+                                        "",
                                         preferences.updateCredId,
                                     )
                                 }
@@ -275,7 +288,7 @@ fun SettingsScreen(
                                             vault.updateAppUpdateSettings(
                                                 true,
                                                 min,
-                                                updateRepoText,
+                                                "",
                                                 preferences.updateCredId,
                                             )
                                         }
@@ -285,15 +298,19 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    OutlinedTextField(
-                        value = updateRepoText,
-                        onValueChange = { updateRepoText = it },
-                        label = { Text("GitHub Release Repo (owner/repo)") },
-                        placeholder = { Text("owner/pocketgit") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("settings_update_repo_input"),
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Update source", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            AppUpdateManager.DEFAULT_UPDATE_REPO,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     val ghCreds = credentials.filter { it.providerType == RemoteProviderType.GITHUB }
                     if (ghCreds.isNotEmpty()) {
                         Row(
@@ -309,7 +326,7 @@ fun SettingsScreen(
                                         vault.updateAppUpdateSettings(
                                             preferences.autoCheckUpdates,
                                             preferences.updateCheckIntervalMinutes,
-                                            updateRepoText,
+                                            "",
                                             null,
                                         )
                                     }
@@ -324,7 +341,7 @@ fun SettingsScreen(
                                             vault.updateAppUpdateSettings(
                                                 preferences.autoCheckUpdates,
                                                 preferences.updateCheckIntervalMinutes,
-                                                updateRepoText,
+                                                "",
                                                 cred.id,
                                             )
                                         }
@@ -336,7 +353,7 @@ fun SettingsScreen(
                     }
                     val statusLine = when (updateState) {
                         is AppUpdateState.Checking -> "Checking GitHub Releases…"
-                        is AppUpdateState.NotConfigured -> "Enter your GitHub owner/repo above to enable updates."
+                        is AppUpdateState.NotConfigured -> "Update source: ${AppUpdateManager.DEFAULT_UPDATE_REPO}"
                         is AppUpdateState.UpToDate -> "Up to date · checked ${TimeFormatter.relative(updateState.checkedAtMs)}"
                         is AppUpdateState.UpdateAvailable -> "New release ${updateState.release.tagName} available!"
                         is AppUpdateState.Downloading -> "Downloading ${updateState.release.tagName}…"
@@ -360,10 +377,10 @@ fun SettingsScreen(
                                     vault.updateAppUpdateSettings(
                                         preferences.autoCheckUpdates,
                                         preferences.updateCheckIntervalMinutes,
-                                        updateRepoText,
+                                        "",
                                         preferences.updateCredId,
                                     )
-                                    updateManager.checkForUpdates(updateRepoText, preferences.updateCredId, manual = true)
+                                    updateManager.checkForUpdates("", preferences.updateCredId, manual = true)
                                 }
                             },
                             enabled = updateState !is AppUpdateState.Checking && updateState !is AppUpdateState.Downloading,

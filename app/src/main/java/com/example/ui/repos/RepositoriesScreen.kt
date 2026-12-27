@@ -1,10 +1,12 @@
 package com.example.ui.repos
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
@@ -87,11 +90,13 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.common.TimeFormatter
 import com.example.core.database.RepositoryEntity
+import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoJobState
 import com.example.ui.components.BranchPill
 import com.example.ui.components.CircularWavyBadge
 import com.example.ui.components.ShaBadge
 import com.example.ui.components.WavySyncProgressBar
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PocketGitThemeTokens
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,6 +104,7 @@ import com.example.ui.theme.PocketGitThemeTokens
 fun RepositoriesScreen(
     repos: List<RepositoryEntity>,
     activeJobs: Map<String, RepoJobState>,
+    incomingUpdates: Map<String, IncomingUpdatesInfo>,
     onRepoClick: (RepositoryEntity) -> Unit,
     onPull: (RepositoryEntity) -> Unit,
     onFetch: (RepositoryEntity) -> Unit,
@@ -222,6 +228,7 @@ fun RepositoriesScreen(
                         RepoCard(
                             repo = repo,
                             jobState = activeJobs[repo.repoId] ?: RepoJobState.Idle,
+                            incomingInfo = incomingUpdates[repo.repoId],
                             onClick = { onRepoClick(repo) },
                             onPull = { onPull(repo) },
                             onFetch = { onFetch(repo) },
@@ -440,6 +447,7 @@ private fun StatChip(
 private fun RepoCard(
     repo: RepositoryEntity,
     jobState: RepoJobState,
+    incomingInfo: IncomingUpdatesInfo?,
     onClick: () -> Unit,
     onPull: () -> Unit,
     onFetch: () -> Unit,
@@ -452,6 +460,7 @@ private fun RepoCard(
     val extra = PocketGitThemeTokens.extraColors
     val isRunning = jobState is RepoJobState.Running || jobState is RepoJobState.Cancelling
     var menuExpanded by remember { mutableStateOf(false) }
+    var incomingExpanded by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -735,6 +744,134 @@ private fun RepoCard(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     WavySyncProgressBar(fraction = jobState.fraction)
+                }
+            }
+
+            if (repo.behindCount > 0 && incomingInfo != null && incomingInfo.commits.isNotEmpty()) {
+                val fileCount = incomingInfo.changedFiles.size
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(extra.diffHunkBg.copy(alpha = 0.72f))
+                        .border(0.8.dp, extra.diffHunkAccent.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                        .clickable { incomingExpanded = !incomingExpanded }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("repo_incoming_preview_${repo.repoId}"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDownward,
+                                contentDescription = null,
+                                tint = extra.diffHunkAccent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = buildString {
+                                    append("${repo.behindCount} incoming ${if (repo.behindCount == 1) "commit" else "commits"}")
+                                    if (fileCount > 0) append(" · $fileCount ${if (fileCount == 1) "file" else "files"}")
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = extra.diffHunkAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (incomingExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = if (incomingExpanded) "Collapse incoming changes" else "Expand incoming changes",
+                            tint = extra.diffHunkAccent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+
+                    val previewList = if (incomingExpanded) incomingInfo.commits.take(5) else incomingInfo.commits.take(1)
+                    previewList.forEach { commit ->
+                        val bodySnippet = commit.fullMessage
+                            .removePrefix(commit.shortMessage)
+                            .trim()
+                            .lineSequence()
+                            .firstOrNull { it.isNotBlank() }
+                            .orEmpty()
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = commit.shortSha,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.sp,
+                                    color = extra.diffHunkAccent,
+                                )
+                                Text(
+                                    text = commit.shortMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = if (incomingExpanded) 2 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (bodySnippet.isNotBlank()) {
+                                Text(
+                                    text = bodySnippet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = if (incomingExpanded) 2 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (incomingExpanded) {
+                                Text(
+                                    text = "${commit.authorName} · ${TimeFormatter.relative(commit.commitTimeEpochMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = incomingExpanded,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (incomingInfo.commits.size > 5) "+${incomingInfo.commits.size - 5} more commits inside" else "Tap to inspect diffs before pulling",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "Details →",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = extra.diffHunkAccent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onClick)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
             }
         }

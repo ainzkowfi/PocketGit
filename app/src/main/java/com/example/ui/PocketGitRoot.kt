@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -61,6 +62,7 @@ import com.example.core.database.RepositoryEntity
 import com.example.domain.git.UnifiedDiffParser
 import com.example.domain.model.FileDiff
 import com.example.domain.model.GitResult
+import com.example.domain.model.IncomingUpdatesInfo
 import com.example.domain.model.RepoJobState
 import com.example.domain.model.SyncPlan
 import com.example.data.update.AppUpdateState
@@ -70,6 +72,7 @@ import com.example.ui.detail.RepoDetailScreen
 import com.example.ui.detail.SafConflictPreviewSheet
 import com.example.ui.diff.DiffViewerScreen
 import com.example.ui.editor.FileEditorScreen
+import com.example.ui.onboarding.OnboardingScreen
 import com.example.ui.repos.AddRepoSheet
 import com.example.ui.repos.ClonePrefill
 import com.example.ui.repos.RepositoriesScreen
@@ -109,8 +112,8 @@ fun PocketGitRoot(container: AppContainer) {
     val repos by container.database.repositoryDao().observeAll().collectAsStateWithLifecycle(initialValue = emptyList())
     val syncLogs by container.database.syncLogDao().observeRecent().collectAsStateWithLifecycle(initialValue = emptyList())
     val credentials by container.credentialVault.credentialsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-    val preferences by container.credentialVault.preferencesFlow.collectAsStateWithLifecycle(
-        initialValue = com.example.core.security.AppPreferences(),
+    val preferencesOrNull by container.credentialVault.preferencesFlow.collectAsStateWithLifecycle(
+        initialValue = null,
     )
     val activeJobs by container.jobCoordinator.activeJobs.collectAsStateWithLifecycle()
     val updateState by container.updateManager.state.collectAsStateWithLifecycle()
@@ -123,18 +126,53 @@ fun PocketGitRoot(container: AppContainer) {
     var conflictPreviewPlan by remember { mutableStateOf<Pair<RepositoryEntity, SyncPlan>?>(null) }
     var logsDialogRepo by remember { mutableStateOf<RepositoryEntity?>(null) }
     var showUpdateSheet by remember { mutableStateOf(false) }
+    var showOnboardingManually by remember { mutableStateOf(false) }
+    var incomingUpdatesByRepo by remember { mutableStateOf<Map<String, IncomingUpdatesInfo>>(emptyMap()) }
 
-    val notificationPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { }
+    val behindSignature = remember(repos) {
+        repos.filter { it.behindCount > 0 }.map { "${it.repoId}:${it.headCommitSha}:${it.behindCount}:${it.lastFetchedEpochMs}" }
+    }
+    LaunchedEffect(behindSignature) {
+        val loaded = mutableMapOf<String, IncomingUpdatesInfo>()
+        repos.filter { it.behindCount > 0 }.forEach { r ->
+            val res = container.gitRepository.getIncomingUpdates(File(r.localPath), limit = 10)
+            if (res is GitResult.Success && res.data.commits.isNotEmpty()) {
+                loaded[r.repoId] = res.data
+            }
+        }
+        incomingUpdatesByRepo = loaded
+    }
 
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         container.jobCoordinator.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    val preferences = preferencesOrNull
+    if (preferences == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+        )
+        return
+    }
+
+    if (!preferences.onboardingCompleted || showOnboardingManually) {
+        OnboardingScreen(
+            savedCredentials = credentials,
+            vault = container.credentialVault,
+            apiClient = container.remoteApiClient,
+            updateManager = container.updateManager,
+            onFinish = {
+                showOnboardingManually = false
+                scope.launch {
+                    container.credentialVault.setOnboardingCompleted(true)
+                }
+            },
+        )
+        return
     }
 
     // Version awareness: check on every app open/resume and refresh install permission status
@@ -435,6 +473,7 @@ fun PocketGitRoot(container: AppContainer) {
                                     0 -> RepositoriesScreen(
                                         repos = repos,
                                         activeJobs = activeJobs,
+                                        incomingUpdates = incomingUpdatesByRepo,
                                         onRepoClick = { subScreen = SubScreen.RepoDetail(it.repoId) },
                                         onPull = { container.jobCoordinator.startPull(it) },
                                         onFetch = { container.jobCoordinator.startFetch(it) },
@@ -453,6 +492,7 @@ fun PocketGitRoot(container: AppContainer) {
                                         credentials = credentials,
                                         vault = container.credentialVault,
                                         apiClient = container.remoteApiClient,
+                                        repoCache = container.remoteRepoCache,
                                         onCloneRemoteRepo = { remoteRepo, credId ->
                                             cloneSheetPrefill = ClonePrefill(
                                                 url = remoteRepo.cloneUrl,
@@ -472,6 +512,7 @@ fun PocketGitRoot(container: AppContainer) {
                                         updateManager = container.updateManager,
                                         updateState = updateState,
                                         onOpenUpdateSheet = { showUpdateSheet = true },
+                                        onOpenSetupGuide = { showOnboardingManually = true },
                                         onNotify = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                                     )
                                 }

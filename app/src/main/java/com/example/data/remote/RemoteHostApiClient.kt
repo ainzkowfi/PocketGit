@@ -74,12 +74,16 @@ class RemoteHostApiClient {
     ): GitResult<String> = withContext(Dispatchers.IO) {
         try {
             val cleanHost = host.trim().lowercase().ifEmpty { provider.defaultHost }
+            val cleanToken = token.trim()
+            if (cleanToken.isEmpty()) {
+                return@withContext GitResult.Failure(GitError.AuthFailed("Please paste a valid token."))
+            }
             when (provider) {
                 RemoteProviderType.GITHUB -> {
                     val base = if (cleanHost == "github.com") "https://api.github.com" else "https://$cleanHost/api/v3"
                     val req = Request.Builder()
                         .url("$base/user")
-                        .header("Authorization", "Bearer $token")
+                        .header("Authorization", "Bearer $cleanToken")
                         .header("Accept", "application/vnd.github+json")
                         .header("User-Agent", "PocketGit-Android")
                         .build()
@@ -99,7 +103,7 @@ class RemoteHostApiClient {
                     val base = "https://$cleanHost/api/v4"
                     val req = Request.Builder()
                         .url("$base/user")
-                        .header("PRIVATE-TOKEN", token)
+                        .header("PRIVATE-TOKEN", cleanToken)
                         .header("User-Agent", "PocketGit-Android")
                         .build()
                     client.newCall(req).execute().use { resp ->
@@ -131,12 +135,13 @@ class RemoteHostApiClient {
     ): GitResult<List<RemoteRepoItem>> = withContext(Dispatchers.IO) {
         try {
             val cleanHost = host.trim().lowercase().ifEmpty { provider.defaultHost }
+            val cleanToken = token.trim()
             if (cleanHost.isEmpty()) {
                 return@withContext GitResult.Failure(GitError.Validation("Enter a valid host name (e.g. github.com or gitlab.com)."))
             }
             when (provider) {
-                RemoteProviderType.GITHUB -> fetchGitHubRepos(cleanHost, token, searchQuery, visibilityFilter, page)
-                RemoteProviderType.GITLAB -> fetchGitLabRepos(cleanHost, token, searchQuery, visibilityFilter, page)
+                RemoteProviderType.GITHUB -> fetchGitHubRepos(cleanHost, cleanToken, searchQuery, visibilityFilter, page)
+                RemoteProviderType.GITLAB -> fetchGitLabRepos(cleanHost, cleanToken, searchQuery, visibilityFilter, page)
                 RemoteProviderType.GENERIC -> GitResult.Failure(
                     GitError.Validation("Repo browsing is supported for GitHub and GitLab accounts."),
                 )

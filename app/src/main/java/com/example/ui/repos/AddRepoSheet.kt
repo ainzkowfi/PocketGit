@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -58,6 +59,7 @@ import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.core.security.SavedCredential
 import com.example.data.sync.SafSyncEngineImpl
+import com.example.domain.model.GitResult
 import kotlinx.coroutines.launch
 
 data class ClonePrefill(
@@ -97,14 +99,22 @@ fun AddRepoSheet(
     var newTokenValue by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
     var mirrorToSaf by remember { mutableStateOf(false) }
+    var createSubfolder by remember { mutableStateOf(true) }
+    var subfolderName by remember(prefill) {
+        mutableStateOf(prefill.name.ifBlank { if (prefill.url.isNotBlank()) SecurityUtils.extractRepoName(prefill.url) else "" })
+    }
+    var pendingCreateSubfolder by remember { mutableStateOf(false) }
     var safTreeUri by remember { mutableStateOf<String?>(null) }
     var safDisplayName by remember { mutableStateOf<String?>(null) }
+    var safError by remember { mutableStateOf<String?>(null) }
     var shallowClone by remember { mutableStateOf(false) }
     var urlError by remember { mutableStateOf<String?>(null) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri: Uri? ->
+        val shouldCreate = pendingCreateSubfolder
+        pendingCreateSubfolder = false
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(
@@ -113,9 +123,28 @@ fun AddRepoSheet(
                 )
             } catch (_: Exception) {
             }
-            safTreeUri = uri.toString()
-            safDisplayName = safSyncEngine.resolveTreeDisplayName(uri)
-            mirrorToSaf = true
+            safError = null
+            if (shouldCreate) {
+                val targetName = subfolderName.trim().ifBlank {
+                    displayName.trim().ifBlank { SecurityUtils.extractRepoName(url) }
+                }
+                scope.launch {
+                    when (val res = safSyncEngine.createSubfolderTreeUri(uri, targetName)) {
+                        is GitResult.Success -> {
+                            safTreeUri = res.data.first.toString()
+                            safDisplayName = res.data.second
+                            mirrorToSaf = true
+                        }
+                        is GitResult.Failure -> {
+                            safError = res.error.message
+                        }
+                    }
+                }
+            } else {
+                safTreeUri = uri.toString()
+                safDisplayName = safSyncEngine.resolveTreeDisplayName(uri)
+                mirrorToSaf = true
+            }
         }
     }
 
@@ -144,7 +173,9 @@ fun AddRepoSheet(
                     url = it
                     urlError = null
                     if (displayName.isBlank() && it.contains("/")) {
-                        displayName = SecurityUtils.extractRepoName(it)
+                        val extracted = SecurityUtils.extractRepoName(it)
+                        displayName = extracted
+                        if (subfolderName.isBlank()) subfolderName = extracted
                     }
                 },
                 label = { Text("Remote HTTPS URL") },
@@ -164,7 +195,12 @@ fun AddRepoSheet(
             ) {
                 OutlinedTextField(
                     value = displayName,
-                    onValueChange = { displayName = it },
+                    onValueChange = {
+                        if (subfolderName.isBlank() || subfolderName == displayName) {
+                            subfolderName = it
+                        }
+                        displayName = it
+                    },
                     label = { Text("Display name") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -270,10 +306,7 @@ fun AddRepoSheet(
                 }
                 SegmentedButton(
                     selected = mirrorToSaf,
-                    onClick = {
-                        mirrorToSaf = true
-                        if (safTreeUri == null) folderPicker.launch(null)
-                    },
+                    onClick = { mirrorToSaf = true },
                     shape = SegmentedButtonDefaults.itemShape(1, 2),
                     icon = { Icon(Icons.Rounded.Folder, null, modifier = Modifier.size(16.dp)) },
                 ) {
@@ -281,14 +314,79 @@ fun AddRepoSheet(
                 }
             }
             if (mirrorToSaf) {
-                OutlinedButton(
-                    onClick = { folderPicker.launch(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Rounded.Folder, null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(safDisplayName ?: "Choose external folder…")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Create new subfolder", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Pick a parent folder and PocketGit creates a clean folder for this repo inside it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = createSubfolder,
+                            onCheckedChange = {
+                                createSubfolder = it
+                                safError = null
+                            },
+                        )
+                    }
+                    if (createSubfolder) {
+                        OutlinedTextField(
+                            value = subfolderName,
+                            onValueChange = {
+                                subfolderName = it
+                                safError = null
+                            },
+                            label = { Text("New folder name") },
+                            placeholder = { Text(displayName.ifBlank { "my-repo" }) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("clone_subfolder_name_input"),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            pendingCreateSubfolder = createSubfolder
+                            folderPicker.launch(null)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("clone_pick_mirror_folder_button"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (createSubfolder) Icons.Rounded.CreateNewFolder else Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = safDisplayName ?: if (createSubfolder) "Pick parent & create folder…" else "Choose existing folder…",
+                        )
+                    }
+                    if (safError != null) {
+                        Text(
+                            text = safError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             }
 
@@ -325,7 +423,7 @@ fun AddRepoSheet(
                         return@Button
                     }
                     scope.launch {
-                        val finalCredId = if (useNewToken && newTokenValue.isNotBlank()) {
+                        val finalCredId = if (useNewToken && newTokenValue.trim().isNotBlank()) {
                             val host = SecurityUtils.extractHost(validUrl) ?: "custom"
                             val provider = when {
                                 host.contains("github") -> RemoteProviderType.GITHUB
@@ -336,7 +434,7 @@ fun AddRepoSheet(
                                 label = "${provider.displayName} ($host)",
                                 host = host,
                                 providerType = provider,
-                                rawToken = newTokenValue,
+                                rawToken = newTokenValue.trim(),
                             ).id
                         } else {
                             selectedCredId

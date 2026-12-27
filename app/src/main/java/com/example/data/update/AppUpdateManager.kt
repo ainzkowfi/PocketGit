@@ -106,12 +106,9 @@ class AppUpdateManager(
         get() = File(context.cacheDir, "updates").apply { mkdirs() }
 
     /**
-     * Resolves the active GitHub repository (`owner/repo`) from Settings override or CI-embedded BuildConfig.
+     * Resolves the hardcoded GitHub repository (`ainzkowfi/PocketGit`) used for in-app updates.
      */
-    fun resolveUpdateRepo(overrideValue: String): String {
-        val candidate = overrideValue.trim().ifBlank { BuildConfig.GITHUB_UPDATE_REPO.trim() }
-        return sanitizeRepoSlug(candidate) ?: ""
-    }
+    fun resolveUpdateRepo(@Suppress("UNUSED_PARAMETER") overrideValue: String = ""): String = DEFAULT_UPDATE_REPO
 
     fun sanitizeRepoSlug(raw: String): String? {
         val cleaned = raw.trim()
@@ -431,6 +428,8 @@ class AppUpdateManager(
     }
 
     companion object {
+        const val DEFAULT_UPDATE_REPO = "ainzkowfi/PocketGit"
+
         /**
          * Semver comparison supporting tags like "1.0", "v1.2.3", "1.2.3-beta1".
          */

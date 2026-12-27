@@ -20,9 +20,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.ClipboardManager
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Public
@@ -37,6 +39,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -58,14 +61,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.core.common.TimeFormatter
 import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.core.security.SavedCredential
 import com.example.data.remote.RemoteHostApiClient
+import com.example.data.remote.RemoteRepoCache
 import com.example.domain.model.GitResult
 import com.example.domain.model.RemoteRepoItem
 import com.example.ui.components.BranchPill
@@ -78,6 +84,7 @@ fun RemoteBrowserScreen(
     credentials: List<SavedCredential>,
     vault: CredentialVault,
     apiClient: RemoteHostApiClient,
+    repoCache: RemoteRepoCache,
     onCloneRemoteRepo: (RemoteRepoItem, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -87,7 +94,11 @@ fun RemoteBrowserScreen(
     var visibilityFilter by remember { mutableStateOf("all") }
     var searchQuery by remember { mutableStateOf("") }
     var repos by remember { mutableStateOf<List<RemoteRepoItem>>(emptyList()) }
+    var newlyAddedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var cachedAtMs by remember { mutableStateOf<Long?>(null) }
+    var liveNotice by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableStateOf(1) }
     var canLoadMore by remember { mutableStateOf(false) }
@@ -97,44 +108,151 @@ fun RemoteBrowserScreen(
         credentials.filter { it.providerType == provider }
     }
 
+    // Instant client-side filtering over cached + live entries
+    val displayedRepos = remember(repos, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) repos else repos.filter {
+            it.fullName.lowercase().contains(q) ||
+                it.name.lowercase().contains(q) ||
+                it.description.lowercase().contains(q) ||
+                (it.language?.lowercase()?.contains(q) == true)
+        }
+    }
+
     LaunchedEffect(matchingCreds) {
         if (selectedCredId == null || matchingCreds.none { it.id == selectedCredId }) {
             selectedCredId = matchingCreds.firstOrNull()?.id
         }
     }
 
-    fun loadRepos(reset: Boolean) {
+    fun loadRepos(reset: Boolean, backgroundRefresh: Boolean = false) {
+        val targetProvider = provider
+        val targetFilter = visibilityFilter
         val cred = matchingCreds.firstOrNull { it.id == selectedCredId } ?: return
+        val targetCredId = cred.id
+        val existingSnapshot = repos
         scope.launch {
-            isLoading = true
+            if (backgroundRefresh || existingSnapshot.isNotEmpty()) {
+                isRefreshing = true
+            } else {
+                isLoading = true
+            }
             errorMessage = null
             val targetPage = if (reset) 1 else page + 1
-            val token = vault.getToken(cred.id)
+            val token = vault.getToken(targetCredId)
             if (token.isNullOrBlank()) {
-                isLoading = false
-                errorMessage = "Could not decrypt token. Please add it again."
+                if (selectedCredId == targetCredId && provider == targetProvider && visibilityFilter == targetFilter) {
+                    isLoading = false
+                    isRefreshing = false
+                    errorMessage = "Could not decrypt token. Please add it again."
+                }
                 return@launch
             }
-            when (val res = apiClient.fetchRepositories(provider, cred.host, token, searchQuery, visibilityFilter, targetPage)) {
+            when (
+                val res = apiClient.fetchRepositories(
+                    provider = targetProvider,
+                    host = cred.host,
+                    token = token,
+                    searchQuery = if (reset && backgroundRefresh) "" else searchQuery,
+                    visibilityFilter = targetFilter,
+                    page = targetPage,
+                )
+            ) {
                 is GitResult.Success -> {
-                    repos = if (reset) res.data else (repos + res.data).distinctBy { it.id }
+                    if (selectedCredId != targetCredId || provider != targetProvider || visibilityFilter != targetFilter) {
+                        return@launch
+                    }
+                    val moreAvailable = res.data.size >= 50
+                    // Merge live into cache only when not using a narrowed search query
+                    if (searchQuery.isBlank() || backgroundRefresh) {
+                        val merged = repoCache.mergeAndSave(
+                            provider = targetProvider,
+                            credId = targetCredId,
+                            visibilityFilter = targetFilter,
+                            existingItems = repos,
+                            incomingItems = res.data,
+                            isFirstPage = reset,
+                            canLoadMore = moreAvailable,
+                            lastPage = targetPage,
+                        )
+                        repos = merged.merged
+                        cachedAtMs = merged.cachedAtEpochMs
+                        if (merged.newlyAddedIds.isNotEmpty()) {
+                            newlyAddedIds = if (reset && repos.size == merged.newlyAddedIds.size) {
+                                emptySet()
+                            } else {
+                                newlyAddedIds + merged.newlyAddedIds
+                            }
+                            if (backgroundRefresh || !reset) {
+                                val count = merged.newlyAddedIds.size
+                                liveNotice = "+$count new ${if (count == 1) "repo" else "repos"} added live"
+                            }
+                        } else if (backgroundRefresh) {
+                            liveNotice = "Up to date"
+                        }
+                    } else {
+                        // Also add searched matches live into the current cached pool so they're cloneable anytime
+                        val merged = repoCache.mergeAndSave(
+                            provider = targetProvider,
+                            credId = targetCredId,
+                            visibilityFilter = targetFilter,
+                            existingItems = repos,
+                            incomingItems = res.data,
+                            isFirstPage = false,
+                            canLoadMore = canLoadMore,
+                            lastPage = page,
+                        )
+                        repos = merged.merged
+                        cachedAtMs = merged.cachedAtEpochMs
+                        if (merged.newlyAddedIds.isNotEmpty()) {
+                            newlyAddedIds = newlyAddedIds + merged.newlyAddedIds
+                        }
+                    }
                     page = targetPage
-                    canLoadMore = res.data.size >= 50
+                    canLoadMore = moreAvailable
                 }
                 is GitResult.Failure -> {
-                    errorMessage = res.error.message
+                    if (selectedCredId != targetCredId || provider != targetProvider || visibilityFilter != targetFilter) {
+                        return@launch
+                    }
+                    if (repos.isEmpty()) {
+                        errorMessage = res.error.message
+                    } else {
+                        liveNotice = "Showing cached list (offline)"
+                    }
                 }
             }
             isLoading = false
+            isRefreshing = false
         }
     }
 
     LaunchedEffect(selectedCredId, visibilityFilter, provider) {
-        if (selectedCredId != null && matchingCreds.any { it.id == selectedCredId }) {
-            loadRepos(reset = true)
+        val credId = selectedCredId
+        if (credId != null && matchingCreds.any { it.id == credId }) {
+            newlyAddedIds = emptySet()
+            liveNotice = null
+            errorMessage = null
+            // 1) Serve cached list instantaneously
+            val cached = repoCache.read(provider, credId, visibilityFilter)
+            if (cached != null && cached.items.isNotEmpty()) {
+                repos = cached.items
+                cachedAtMs = cached.cachedAtEpochMs
+                canLoadMore = cached.canLoadMore
+                page = cached.lastPage
+                isLoading = false
+                // 2) Quietly sync newest entries live in the background
+                loadRepos(reset = true, backgroundRefresh = true)
+            } else {
+                repos = emptyList()
+                cachedAtMs = null
+                loadRepos(reset = true, backgroundRefresh = false)
+            }
         } else {
             repos = emptyList()
+            cachedAtMs = null
             errorMessage = null
+            liveNotice = null
         }
     }
 
@@ -142,11 +260,13 @@ fun RemoteBrowserScreen(
         TopAppBar(
             title = { Text("Browse Remotes", style = MaterialTheme.typography.headlineSmall) },
             actions = {
-                IconButton(
-                    onClick = { showAddTokenDialog = true },
-                    modifier = Modifier.testTag("browser_add_token_button"),
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Connect account token")
+                if (matchingCreds.isNotEmpty()) {
+                    IconButton(
+                        onClick = { showAddTokenDialog = true },
+                        modifier = Modifier.testTag("browser_add_token_button"),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Connect account token")
+                    }
                 }
                 if (selectedCredId != null) {
                     IconButton(onClick = { loadRepos(reset = true) }) {
@@ -233,6 +353,50 @@ fun RemoteBrowserScreen(
                         )
                     }
                 }
+
+                // Subtle cache & live-sync status row
+                if (repos.isNotEmpty() || isRefreshing) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val cacheLabel = buildString {
+                            append("${displayedRepos.size}")
+                            if (searchQuery.isNotBlank() && displayedRepos.size != repos.size) {
+                                append(" of ${repos.size}")
+                            }
+                            append(" repos")
+                            cachedAtMs?.let { ts -> append(" · cached ${TimeFormatter.relative(ts)}") }
+                        }
+                        Text(
+                            text = cacheLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (isRefreshing) {
+                            Text(
+                                text = "Syncing live…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else if (!liveNotice.isNullOrBlank()) {
+                            Text(
+                                text = liveNotice!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (liveNotice!!.startsWith("+")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (isRefreshing) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                        )
+                    }
+                }
             }
         }
 
@@ -240,7 +404,7 @@ fun RemoteBrowserScreen(
 
         if (isLoading && repos.isEmpty()) {
             ShimmerSkeletonList(count = 6)
-        } else if (errorMessage != null) {
+        } else if (errorMessage != null && repos.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -259,13 +423,15 @@ fun RemoteBrowserScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(repos, key = { it.id }) { item ->
+                items(displayedRepos, key = { it.id }) { item ->
                     RemoteRepoCard(
                         item = item,
+                        isNew = item.id in newlyAddedIds,
                         onClone = { selectedCredId?.let { cid -> onCloneRemoteRepo(item, cid) } },
+                        modifier = Modifier.animateItem(),
                     )
                 }
-                if (canLoadMore) {
+                if (canLoadMore && searchQuery.isBlank()) {
                     item {
                         Box(
                             modifier = Modifier
@@ -273,8 +439,11 @@ fun RemoteBrowserScreen(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            FilledTonalButton(onClick = { loadRepos(reset = false) }, enabled = !isLoading) {
-                                if (isLoading) {
+                            FilledTonalButton(
+                                onClick = { loadRepos(reset = false) },
+                                enabled = !isLoading && !isRefreshing,
+                            ) {
+                                if (isRefreshing) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                 } else {
                                     Text("Load more")
@@ -283,10 +452,11 @@ fun RemoteBrowserScreen(
                         }
                     }
                 }
-                if (repos.isEmpty() && !isLoading) {
+                if (displayedRepos.isEmpty() && !isLoading && !isRefreshing) {
                     item {
                         Text(
-                            "No repositories found for this filter.",
+                            if (searchQuery.isNotBlank()) "No cached repos match \"$searchQuery\". Tap Go to search remotely."
+                            else "No repositories found for this filter.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(24.dp),
@@ -354,14 +524,21 @@ private fun ConnectAccountCard(
 @Composable
 private fun RemoteRepoCard(
     item: RemoteRepoItem,
+    isNew: Boolean = false,
     onClone: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .border(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+            .border(
+                width = if (isNew) 1.2.dp else 0.8.dp,
+                color = if (isNew) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(18.dp),
+            ),
     ) {
         Row(
             modifier = Modifier.padding(14.dp),
@@ -384,7 +561,19 @@ private fun RemoteRepoCard(
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (isNew) {
+                        Text(
+                            text = "NEW",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
                 }
                 if (item.description.isNotBlank()) {
                     Spacer(modifier = Modifier.height(4.dp))
@@ -445,6 +634,7 @@ fun AddTokenDialog(
     onDismiss: () -> Unit,
     onSaved: (SavedCredential) -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var provider by remember { mutableStateOf(initialProvider) }
     var label by remember { mutableStateOf("") }
@@ -493,6 +683,23 @@ fun AddTokenDialog(
                     label = { Text("Token (PAT)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                                if (clipText.isNotEmpty()) {
+                                    token = clipText
+                                    statusMsg = null
+                                } else {
+                                    statusMsg = "Clipboard is empty."
+                                    statusIsError = true
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste token")
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("dialog_pat_input"),
@@ -509,29 +716,43 @@ fun AddTokenDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (token.isBlank()) {
+                    val cleanToken = token.trim()
+                    if (cleanToken.isBlank()) {
                         statusMsg = "Enter a token first."
                         statusIsError = true
                         return@Button
                     }
                     scope.launch {
                         testing = true
-                        val verify = apiClient.verifyToken(provider, host, token)
-                        if (verify is GitResult.Success || provider == RemoteProviderType.GENERIC) {
-                            val hint = (verify as? GitResult.Success)?.data.orEmpty()
-                            val saved = vault.saveCredential(
-                                label = label.ifBlank { if (hint.isNotBlank() && provider != RemoteProviderType.GENERIC) "${provider.displayName} (@$hint)" else provider.displayName },
-                                host = host,
-                                providerType = provider,
-                                rawToken = token,
-                                usernameHint = if (provider == RemoteProviderType.GITLAB) "oauth2" else "x-access-token",
-                            )
-                            onSaved(saved)
-                        } else if (verify is GitResult.Failure) {
-                            statusMsg = verify.error.message
+                        statusMsg = null
+                        try {
+                            val verify = apiClient.verifyToken(provider, host, cleanToken)
+                            if (verify is GitResult.Success || provider == RemoteProviderType.GENERIC) {
+                                val hint = (verify as? GitResult.Success)?.data.orEmpty()
+                                val saved = vault.saveCredential(
+                                    label = label.trim().ifBlank {
+                                        if (hint.isNotBlank() && provider != RemoteProviderType.GENERIC) {
+                                            "${provider.displayName} (@$hint)"
+                                        } else {
+                                            provider.displayName
+                                        }
+                                    },
+                                    host = host.trim().ifEmpty { provider.defaultHost },
+                                    providerType = provider,
+                                    rawToken = cleanToken,
+                                    usernameHint = if (provider == RemoteProviderType.GITLAB) "oauth2" else "x-access-token",
+                                )
+                                onSaved(saved)
+                            } else if (verify is GitResult.Failure) {
+                                statusMsg = verify.error.message
+                                statusIsError = true
+                            }
+                        } catch (t: Throwable) {
+                            statusMsg = "Could not save token: ${t.message ?: "Unknown error"}"
                             statusIsError = true
+                        } finally {
+                            testing = false
                         }
-                        testing = false
                     }
                 },
                 enabled = !testing,

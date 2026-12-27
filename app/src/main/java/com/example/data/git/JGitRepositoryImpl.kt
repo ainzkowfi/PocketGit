@@ -564,6 +564,79 @@ class JGitRepositoryImpl(
         }
     }
 
+    /**
+     * Lists incoming commits (including full commit descriptions) and changed file paths
+     * on the tracked remote branch that are not yet in local HEAD.
+     */
+    suspend fun getIncomingUpdates(
+        repoDir: File,
+        limit: Int = 25,
+    ): GitResult<com.example.domain.model.IncomingUpdatesInfo> = withContext(Dispatchers.IO) {
+        try {
+            Git.open(repoDir).use { git ->
+                val repo = git.repository
+                val branch = repo.branch ?: return@withContext GitResult.Success(
+                    com.example.domain.model.IncomingUpdatesInfo("", emptyList(), emptyList()),
+                )
+                val tracking = BranchTrackingStatus.of(repo, branch)
+                val remoteRefName = tracking?.remoteTrackingBranch
+                    ?: "refs/remotes/origin/$branch"
+                val remoteId = repo.resolve(remoteRefName)
+                val headId = repo.resolve(Constants.HEAD)
+                if (remoteId == null || headId == null || remoteId == headId) {
+                    return@withContext GitResult.Success(
+                        com.example.domain.model.IncomingUpdatesInfo(
+                            remoteRefName.removePrefix(Constants.R_REMOTES),
+                            emptyList(),
+                            emptyList(),
+                        ),
+                    )
+                }
+
+                val refMap = buildRefMap(repo, headId)
+                val incoming = mutableListOf<CommitItem>()
+                RevWalk(repo).use { rw ->
+                    val remoteCommit = rw.parseCommit(remoteId)
+                    val headCommit = rw.parseCommit(headId)
+                    rw.markStart(remoteCommit)
+                    rw.markUninteresting(headCommit)
+                    var count = 0
+                    for (c in rw) {
+                        if (count >= limit) break
+                        incoming.add(
+                            CommitItem(
+                                sha = c.name,
+                                shortSha = c.name.take(7),
+                                shortMessage = c.shortMessage,
+                                fullMessage = c.fullMessage.trim(),
+                                authorName = c.authorIdent.name,
+                                authorEmail = c.authorIdent.emailAddress,
+                                commitTimeEpochMs = c.commitTime.toLong() * 1000L,
+                                parentShas = c.parents.map { it.name },
+                                refs = refMap[c.name].orEmpty(),
+                            ),
+                        )
+                        count += 1
+                    }
+                }
+                val changedPaths = if (incoming.isNotEmpty()) {
+                    diffChangedPaths(repo, headId.name, remoteId.name)
+                } else {
+                    emptyList()
+                }
+                GitResult.Success(
+                    com.example.domain.model.IncomingUpdatesInfo(
+                        remoteBranchName = remoteRefName.removePrefix(Constants.R_REMOTES),
+                        commits = incoming,
+                        changedFiles = changedPaths,
+                    ),
+                )
+            }
+        } catch (t: Throwable) {
+            GitResult.Failure(GitErrorMapper.map(t))
+        }
+    }
+
     private fun computeAheadBehind(repo: Repository): AheadBehind {
         return try {
             val branch = repo.branch ?: return AheadBehind(0, 0)

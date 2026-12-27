@@ -97,6 +97,12 @@ data class AheadBehind(
     val behind: Int,
 )
 
+data class IncomingUpdatesInfo(
+    val remoteBranchName: String,
+    val commits: List<CommitItem>,
+    val changedFiles: List<String>,
+)
+
 data class PullOutcome(
     val oldHeadSha: String,
     val newHeadSha: String,

@@ -16,11 +16,10 @@ android {
     applicationId = "com.aistudio.pocketgit.kxmpzq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.1"
 
-    val updateRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim().replace("\"", "")
-    buildConfigField("String", "GITHUB_UPDATE_REPO", "\"$updateRepo\"")
+    buildConfigField("String", "GITHUB_UPDATE_REPO", "\"ainzkowfi/PocketGit\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

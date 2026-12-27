@@ -66,9 +66,9 @@ Configure these under **GitHub → Settings → Secrets and variables → Action
 ## In-App Updates Setup
 
 1. Open **PocketGit → Settings → App Updates**.
-2. Confirm the **GitHub Release Repo** (`owner/repo`). APKs built from GitHub Actions prefill this automatically; local builds let you enter it once in Settings.
-3. For **private repositories**, optionally select a saved GitHub PAT from your Encrypted Token Vault.
-4. Choose how often PocketGit checks while open (**2m**, **5m**, **10m**, **15m**). Every app open checks immediately as well.
+2. Updates are preconfigured to check **`ainzkowfi/PocketGit`** GitHub Releases automatically on every app open and periodically while in the foreground.
+3. If the repository is **private**, optionally select a saved GitHub PAT from your Encrypted Token Vault.
+4. Choose how often PocketGit checks while open (**2m**, **5m**, **10m**, **15m**).
 5. When a newer `v*` release is found, tap the update banner → **Download Update** → **Install Now**. On Android 8+, you'll be guided once to allow *Install unknown apps* for PocketGit.
 
 > **Version Bumping:** Update `versionCode` and `versionName` in `app/build.gradle.kts`, commit, and push a matching tag (e.g. `v1.1`). PocketGit compares versions semantically (`v1.1` > `1.0`).

@@ -13,9 +13,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.common.SecurityUtils
 import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
@@ -56,6 +58,7 @@ data class AppPreferences(
     val updateRepoOverride: String = "",
     val updateCredId: String? = null,
     val dismissedUpdateTag: String = "",
+    val onboardingCompleted: Boolean = false,
 )
 
 class KeystoreCipher {
@@ -129,6 +132,7 @@ class CredentialVault(
         val UPDATE_REPO_OVERRIDE = stringPreferencesKey("update_repo_override")
         val UPDATE_CRED_ID = stringPreferencesKey("update_cred_id")
         val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         fun tokenKey(id: String) = stringPreferencesKey("pat_blob_$id")
     }
 
@@ -153,6 +157,7 @@ class CredentialVault(
             updateRepoOverride = prefs[Keys.UPDATE_REPO_OVERRIDE].orEmpty(),
             updateCredId = prefs[Keys.UPDATE_CRED_ID]?.takeIf { it.isNotBlank() },
             dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG].orEmpty(),
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
         )
     }
 
@@ -175,7 +180,7 @@ class CredentialVault(
             maskedSuffix = SecurityUtils.maskToken(trimmedToken),
             usernameHint = usernameHint.trim(),
         )
-        val encryptedBlob = cipher.encrypt(trimmedToken)
+        val encryptedBlob = withContext(Dispatchers.IO) { cipher.encrypt(trimmedToken) }
         context.pocketGitDataStore.edit { prefs ->
             prefs[Keys.tokenKey(id)] = encryptedBlob
             val list = parseMetadata(prefs[Keys.CREDENTIALS_META]).toMutableList()
@@ -186,10 +191,10 @@ class CredentialVault(
         return entry
     }
 
-    suspend fun getToken(id: String): String? {
+    suspend fun getToken(id: String): String? = withContext(Dispatchers.IO) {
         val prefs = context.pocketGitDataStore.data.first()
-        val blob = prefs[Keys.tokenKey(id)] ?: return null
-        return cipher.decrypt(blob)
+        val blob = prefs[Keys.tokenKey(id)] ?: return@withContext null
+        cipher.decrypt(blob)
     }
 
     suspend fun getCredentialById(id: String): SavedCredential? {
@@ -243,6 +248,12 @@ class CredentialVault(
     suspend fun dismissUpdateTag(tag: String) {
         context.pocketGitDataStore.edit { prefs ->
             prefs[Keys.DISMISSED_UPDATE_TAG] = tag
+        }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.pocketGitDataStore.edit { prefs ->
+            prefs[Keys.ONBOARDING_COMPLETED] = completed
         }
     }
 
