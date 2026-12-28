@@ -48,7 +48,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -858,8 +858,8 @@ fun RepoDetailScreen(
                         FilterChip(
                             selected = historyViewMode == 0,
                             onClick = { historyViewMode = 0 },
-                            leadingIcon = { Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("Timeline map", fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Branch history", fontSize = 12.sp) },
                             modifier = Modifier.testTag("history_mode_map"),
                         )
                         FilterChip(

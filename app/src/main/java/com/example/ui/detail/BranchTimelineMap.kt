@@ -1,60 +1,69 @@
 package com.example.ui.detail
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Commit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.ZoomIn
-import androidx.compose.material.icons.rounded.ZoomOut
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.git.BranchTimelineModel
+import com.example.domain.model.CommitItem
 import com.example.domain.model.PullRequestState
 import com.example.domain.model.TimelineBranchStatus
 import com.example.domain.model.TimelineBranchTrack
@@ -64,7 +73,13 @@ import com.example.ui.theme.PocketGitThemeTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
+
+private enum class BranchHistoryFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    MERGED("Merged"),
+    DELETED_CLOSED("Deleted / Closed"),
+}
 
 @Composable
 fun BranchTimelineMap(
@@ -78,38 +93,44 @@ fun BranchTimelineMap(
 ) {
     val extra = PocketGitThemeTokens.extraColors
     val laneColors = extra.branchLanes
-    val surfaceColor = MaterialTheme.colorScheme.surface
-    val outlineColor = MaterialTheme.colorScheme.outlineVariant
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
 
-    var zoomStep by remember { mutableIntStateOf(1) } // 0=compact, 1=normal, 2=wide
-    val timelineWidthDp = when (zoomStep) {
-        0 -> 640.dp
-        2 -> 1480.dp
-        else -> 980.dp
+    var selectedFilter by remember { mutableStateOf(BranchHistoryFilter.ALL) }
+    var expandedTrackIds by remember { mutableStateOf(setOf<String>()) }
+
+    val fullDateFormatter = remember {
+        SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault())
     }
-    val laneHeightDp = 64.dp
-    val topAxisHeightDp = 34.dp
-    val bottomPadDp = 28.dp
-    val leftPadDp = 42.dp
-    val rightPadDp = 120.dp
-    val totalHeightDp = topAxisHeightDp + laneHeightDp * (model.maxLaneIndex + 1).coerceAtLeast(2) + bottomPadDp
-
-    val hScroll = rememberScrollState()
-    val vScroll = rememberScrollState()
-    val density = LocalDensity.current
-
-    // Scroll to the newest end on first load so users immediately see recent branches & PRs
-    LaunchedEffect(model.tracks.size, zoomStep) {
-        if (hScroll.maxValue > 0 && hScroll.value == 0) {
-            hScroll.scrollTo(hScroll.maxValue)
-        }
+    val commitDateFormatter = remember {
+        SimpleDateFormat("MMM d · HH:mm", Locale.getDefault())
     }
 
-    val spanMs = (model.maxEpochMs - model.minEpochMs).coerceAtLeast(3_600_000L).toFloat()
+    val filteredSortedTracks = remember(model.tracks, selectedFilter) {
+        model.tracks
+            .filter { track ->
+                when (selectedFilter) {
+                    BranchHistoryFilter.ALL -> true
+                    BranchHistoryFilter.ACTIVE ->
+                        track.status == TimelineBranchStatus.BASE ||
+                            track.status == TimelineBranchStatus.ACTIVE
+                    BranchHistoryFilter.MERGED ->
+                        track.status == TimelineBranchStatus.MERGED ||
+                            track.status == TimelineBranchStatus.MERGED_DELETED
+                    BranchHistoryFilter.DELETED_CLOSED ->
+                        track.status == TimelineBranchStatus.MERGED_DELETED ||
+                            track.status == TimelineBranchStatus.CLOSED_DELETED
+                }
+            }
+            .sortedWith(
+                compareByDescending<TimelineBranchTrack> { it.status == TimelineBranchStatus.BASE }
+                    .thenByDescending { it.endEpochMs }
+                    .thenByDescending { it.commits.maxOfOrNull { c -> c.commitTimeEpochMs } ?: 0L }
+                    .thenByDescending { it.startEpochMs },
+            )
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Map controls bar
+        // Top bar: PR/MR sync status pill + loading spinner + refresh button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,86 +140,67 @@ fun BranchTimelineMap(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f),
             ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (prCount > 0) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    color = if (prCount > 0) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
                 ) {
                     Text(
                         text = when {
                             loadingPrs -> "Syncing PRs…"
                             prCount > 0 -> "$prCount PRs/MRs"
                             !prStatusMessage.isNullOrBlank() -> "Git only"
-                            else -> "Drag to explore"
+                            else -> "${model.tracks.size} branches"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (prCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (prCount > 0) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            onSurfaceVariant
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
-                if (loadingPrs) {
-                    CircularWavyBadge(size = 16.dp)
-                } else {
-                    IconButton(
-                        onClick = onRefreshPrs,
-                        modifier = Modifier.testTag("timeline_refresh_prs_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh pull requests",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+
+                if (prCount > 0 && !loadingPrs) {
+                    Text(
+                        text = "${filteredSortedTracks.size} shown",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = { if (zoomStep > 0) zoomStep-- },
-                    enabled = zoomStep > 0,
-                    modifier = Modifier.testTag("timeline_zoom_out"),
+            if (loadingPrs) {
+                Box(
+                    modifier = Modifier.size(48.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out timeline", modifier = Modifier.size(20.dp))
+                    CircularWavyBadge(size = 18.dp)
                 }
-                Text(
-                    text = when (zoomStep) {
-                        0 -> "Fit"
-                        2 -> "1.5×"
-                        else -> "1×"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = onSurfaceVariant,
-                )
+            } else {
                 IconButton(
-                    onClick = { if (zoomStep < 2) zoomStep++ },
-                    enabled = zoomStep < 2,
-                    modifier = Modifier.testTag("timeline_zoom_in"),
+                    onClick = onRefreshPrs,
+                    modifier = Modifier.testTag("timeline_refresh_prs_button"),
                 ) {
-                    Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in timeline", modifier = Modifier.size(20.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh pull requests",
+                        tint = onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
-        }
-
-        // Subtle legend row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LegendItem(label = "Active", color = laneColors[1 % laneColors.size], dashed = false)
-            LegendItem(label = "Merged", color = extra.successAccent, dashed = false)
-            LegendItem(label = "Deleted / Closed", color = onSurfaceVariant.copy(alpha = 0.7f), dashed = true)
-            LegendItem(label = "Open PR", color = MaterialTheme.colorScheme.primary, dashed = false, ring = true)
         }
 
         if (!prStatusMessage.isNullOrBlank() && prCount == 0 && !loadingPrs) {
@@ -212,292 +214,423 @@ fun BranchTimelineMap(
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Draggable horizontal + vertical metro map canvas
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        // Horizontally scrollable filter chips
+        Row(
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-                .border(0.8.dp, outlineColor.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val totalWidthDp = leftPadDp + timelineWidthDp + rightPadDp
-            val totalWidthPx = with(density) { totalWidthDp.toPx() }
-            val leftPadPx = with(density) { leftPadDp.toPx() }
-            val timelineWidthPx = with(density) { timelineWidthDp.toPx() }
-            val laneHeightPx = with(density) { laneHeightDp.toPx() }
-            val topAxisHeightPx = with(density) { topAxisHeightDp.toPx() }
-
-            fun xForMs(ms: Long): Float {
-                val frac = ((ms - model.minEpochMs).toFloat() / spanMs).coerceIn(0f, 1f)
-                return leftPadPx + frac * timelineWidthPx
+            BranchHistoryFilter.entries.forEach { filter ->
+                val isSelected = selectedFilter == filter
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { selectedFilter = filter },
+                    label = {
+                        Text(
+                            text = filter.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 12.sp,
+                        )
+                    },
+                    modifier = Modifier.testTag("branch_history_filter_${filter.name.lowercase(Locale.ROOT)}"),
+                )
             }
+        }
 
-            fun yForLane(lane: Int): Float {
-                return topAxisHeightPx + lane * laneHeightPx + laneHeightPx * 0.5f
-            }
+        Spacer(modifier = Modifier.height(4.dp))
 
-            val dateTicks = remember(model.minEpochMs, model.maxEpochMs, zoomStep) {
-                val tickCount = when (zoomStep) {
-                    0 -> 4
-                    2 -> 8
-                    else -> 6
-                }
-                val fmt = SimpleDateFormat("MMM d", Locale.getDefault())
-                (0..tickCount).map { i ->
-                    val ms = model.minEpochMs + ((spanMs * i) / tickCount).toLong()
-                    ms to fmt.format(Date(ms))
-                }
-            }
-
+        if (filteredSortedTracks.isEmpty()) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .horizontalScroll(hScroll)
-                    .verticalScroll(vScroll),
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 24.dp, vertical = 32.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(totalWidthDp)
-                        .height(totalHeightDp)
-                        .testTag("branch_timeline_canvas"),
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
-                        val baseY = yForLane(0)
-
-                        // Subtle vertical time guide lines
-                        for ((ms, _) in dateTicks) {
-                            val tx = xForMs(ms)
-                            drawLine(
-                                color = outlineColor.copy(alpha = 0.25f),
-                                start = Offset(tx, topAxisHeightPx),
-                                end = Offset(tx, size.height - 12f),
-                                strokeWidth = 1.dp.toPx(),
-                            )
-                        }
-
-                        // Subtle horizontal lane rails
-                        for (lane in 0..model.maxLaneIndex) {
-                            val ly = yForLane(lane)
-                            drawLine(
-                                color = outlineColor.copy(alpha = 0.14f),
-                                start = Offset(leftPadPx * 0.4f, ly),
-                                end = Offset(totalWidthPx - 20f, ly),
-                                strokeWidth = 1.dp.toPx(),
-                            )
-                        }
-
-                        // Draw branch tracks (non-base first, then base trunk on top so junctions look crisp)
-                        val ordered = model.tracks.sortedByDescending { it.laneIndex }
-                        for (track in ordered) {
-                            val isDeleted = track.status == TimelineBranchStatus.MERGED_DELETED ||
-                                track.status == TimelineBranchStatus.CLOSED_DELETED
-                            val trackColor = when (track.status) {
-                                TimelineBranchStatus.BASE -> laneColors[0]
-                                TimelineBranchStatus.MERGED -> extra.successAccent
-                                TimelineBranchStatus.MERGED_DELETED -> extra.successAccent.copy(alpha = 0.72f)
-                                TimelineBranchStatus.CLOSED_DELETED -> onSurfaceVariant.copy(alpha = 0.55f)
-                                TimelineBranchStatus.ACTIVE -> laneColors[track.colorIndex % laneColors.size]
-                            }
-                            val strokeW = if (track.laneIndex == 0) 4.dp.toPx() else 2.8.dp.toPx()
-                            val stroke = Stroke(
-                                width = strokeW,
-                                cap = StrokeCap.Round,
-                                pathEffect = if (isDeleted) dashEffect else null,
-                            )
-
-                            val startX = xForMs(track.startEpochMs)
-                            val endX = xForMs(track.endEpochMs).coerceAtLeast(startX + 36.dp.toPx())
-                            val laneY = yForLane(track.laneIndex)
-
-                            if (track.laneIndex == 0) {
-                                // Base trunk line
-                                drawLine(
-                                    color = trackColor,
-                                    start = Offset(startX, baseY),
-                                    end = Offset(endX, baseY),
-                                    strokeWidth = strokeW,
-                                    cap = StrokeCap.Round,
-                                )
-                                // Commit dots along base trunk
-                                track.commits.take(40).forEach { c ->
-                                    val cx = xForMs(c.commitTimeEpochMs)
-                                    drawCircle(color = surfaceColor, radius = 4.dp.toPx(), center = Offset(cx, baseY))
-                                    drawCircle(color = trackColor, radius = 3.dp.toPx(), center = Offset(cx, baseY))
-                                }
-                            } else {
-                                // Curve out from base trunk to this branch's lane
-                                val curveSpan = ((endX - startX) * 0.25f).coerceIn(18.dp.toPx(), 54.dp.toPx())
-                                val forkEndX = (startX + curveSpan).coerceAtMost(endX - 12.dp.toPx())
-                                val path = Path().apply {
-                                    moveTo(startX, baseY)
-                                    cubicTo(
-                                        startX + curveSpan * 0.4f, baseY,
-                                        forkEndX - curveSpan * 0.4f, laneY,
-                                        forkEndX, laneY,
-                                    )
-                                }
-                                if (track.isEnded && (track.status == TimelineBranchStatus.MERGED || track.status == TimelineBranchStatus.MERGED_DELETED)) {
-                                    val mergeStartX = (endX - curveSpan).coerceAtLeast(forkEndX)
-                                    path.lineTo(mergeStartX, laneY)
-                                    path.cubicTo(
-                                        mergeStartX + curveSpan * 0.4f, laneY,
-                                        endX - curveSpan * 0.4f, baseY,
-                                        endX, baseY,
-                                    )
-                                } else {
-                                    path.lineTo(endX, laneY)
-                                }
-                                drawPath(path = path, color = trackColor, style = stroke)
-
-                                // Fork junction dot on base trunk
-                                drawCircle(color = trackColor, radius = 3.2.dp.toPx(), center = Offset(startX, baseY))
-
-                                // Commit dots on this branch track
-                                val innerStart = forkEndX
-                                val innerEnd = if (track.isEnded && track.status != TimelineBranchStatus.CLOSED_DELETED) {
-                                    (endX - curveSpan).coerceAtLeast(innerStart)
-                                } else {
-                                    endX
-                                }
-                                track.commits.take(15).forEach { c ->
-                                    val cx = xForMs(c.commitTimeEpochMs).coerceIn(innerStart, innerEnd)
-                                    drawCircle(color = surfaceColor, radius = 4.dp.toPx(), center = Offset(cx, laneY))
-                                    drawCircle(color = trackColor, radius = 2.8.dp.toPx(), center = Offset(cx, laneY))
-                                }
-
-                                // End node marker
-                                when (track.status) {
-                                    TimelineBranchStatus.MERGED,
-                                    TimelineBranchStatus.MERGED_DELETED -> {
-                                        drawCircle(color = trackColor, radius = 5.dp.toPx(), center = Offset(endX, baseY))
-                                        drawCircle(color = surfaceColor, radius = 2.2.dp.toPx(), center = Offset(endX, baseY))
-                                    }
-                                    TimelineBranchStatus.CLOSED_DELETED -> {
-                                        val r = 4.5.dp.toPx()
-                                        drawLine(trackColor, Offset(endX - r, laneY - r), Offset(endX + r, laneY + r), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                                        drawLine(trackColor, Offset(endX - r, laneY + r), Offset(endX + r, laneY - r), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                                    }
-                                    else -> {
-                                        drawCircle(color = trackColor, radius = 5.dp.toPx(), center = Offset(endX, laneY))
-                                        if (track.pullRequest?.state == PullRequestState.OPEN) {
-                                            drawCircle(
-                                                color = trackColor,
-                                                radius = 8.dp.toPx(),
-                                                center = Offset(endX, laneY),
-                                                style = Stroke(width = 1.6.dp.toPx()),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    Icon(
+                        imageVector = Icons.Rounded.AccountTree,
+                        contentDescription = null,
+                        tint = onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = if (selectedFilter == BranchHistoryFilter.ALL) {
+                            "No branches recorded yet."
+                        } else {
+                            "No ${selectedFilter.label.lowercase(Locale.getDefault())} branches found."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                items(
+                    items = filteredSortedTracks,
+                    key = { it.id },
+                ) { track ->
+                    val accentColor = remember(track.status, track.colorIndex, laneColors, extra.successAccent, onSurfaceVariant) {
+                        resolveTrackAccentColor(
+                            track = track,
+                            laneColors = laneColors,
+                            successAccent = extra.successAccent,
+                            mutedColor = onSurfaceVariant,
+                        )
                     }
+                    val isExpanded = track.id in expandedTrackIds
+                    BranchHistoryCard(
+                        track = track,
+                        accentColor = accentColor,
+                        isExpanded = isExpanded,
+                        fullDateFormatter = fullDateFormatter,
+                        commitDateFormatter = commitDateFormatter,
+                        onHeaderClick = { onTrackClick(track) },
+                        onToggleExpand = {
+                            expandedTrackIds = if (isExpanded) {
+                                expandedTrackIds - track.id
+                            } else {
+                                expandedTrackIds + track.id
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
 
-                    // Date tick labels along top rail
-                    dateTicks.forEach { (ms, label) ->
-                        val tx = xForMs(ms)
+private fun resolveTrackAccentColor(
+    track: TimelineBranchTrack,
+    laneColors: List<Color>,
+    successAccent: Color,
+    mutedColor: Color,
+): Color = when (track.status) {
+    TimelineBranchStatus.BASE -> laneColors.getOrElse(0) { successAccent }
+    TimelineBranchStatus.ACTIVE -> laneColors.getOrElse(track.colorIndex % laneColors.size.coerceAtLeast(1)) { successAccent }
+    TimelineBranchStatus.MERGED -> successAccent
+    TimelineBranchStatus.MERGED_DELETED -> successAccent.copy(alpha = 0.72f)
+    TimelineBranchStatus.CLOSED_DELETED -> mutedColor.copy(alpha = 0.75f)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BranchHistoryCard(
+    track: TimelineBranchTrack,
+    accentColor: Color,
+    isExpanded: Boolean,
+    fullDateFormatter: SimpleDateFormat,
+    commitDateFormatter: SimpleDateFormat,
+    onHeaderClick: () -> Unit,
+    onToggleExpand: () -> Unit,
+) {
+    val extra = PocketGitThemeTokens.extraColors
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val sortedCommits = remember(track.commits) {
+        track.commits.sortedByDescending { it.commitTimeEpochMs }
+    }
+
+    val statusIcon: ImageVector? = when (track.status) {
+        TimelineBranchStatus.MERGED, TimelineBranchStatus.MERGED_DELETED -> Icons.Rounded.Merge
+        TimelineBranchStatus.CLOSED_DELETED -> Icons.Rounded.Close
+        else -> null
+    }
+
+    val endLabel = when (track.status) {
+        TimelineBranchStatus.MERGED, TimelineBranchStatus.MERGED_DELETED -> "Merged"
+        TimelineBranchStatus.CLOSED_DELETED -> "Closed"
+        else -> "Last commit"
+    }
+
+    val startedFormatted = remember(track.startEpochMs, fullDateFormatter) {
+        formatEpoch(track.startEpochMs, fullDateFormatter)
+    }
+    val endedFormatted = remember(track.endEpochMs, fullDateFormatter) {
+        formatEpoch(track.endEpochMs, fullDateFormatter)
+    }
+
+    val pr = track.pullRequest
+    val prColor = when (pr?.state) {
+        PullRequestState.OPEN -> MaterialTheme.colorScheme.primary
+        PullRequestState.MERGED -> extra.successAccent
+        PullRequestState.CLOSED -> onSurfaceVariant
+        null -> Color.Transparent
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min),
+        ) {
+            // Left status accent bar
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .fillMaxHeight()
+                    .background(accentColor),
+            )
+
+            Column(modifier = Modifier.weight(1f)) {
+                // Clickable header (Row 1 + Row 2) wired to onTrackClick
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("timeline_track_${track.title}")
+                        .clickable(onClick = onHeaderClick)
+                        .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // Row 1: status dot/icon + monospace branch title + status badge + PR/MR badge
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (statusIcon != null) {
+                                Icon(
+                                    imageVector = statusIcon,
+                                    contentDescription = track.status.label,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(accentColor),
+                                )
+                            }
+                        }
+
                         Text(
-                            text = label,
-                            fontSize = 10.sp,
-                            color = onSurfaceVariant.copy(alpha = 0.78f),
-                            modifier = Modifier.offset {
-                                IntOffset((tx - 18.dp.toPx()).roundToInt().coerceAtLeast(4), 10)
-                            },
+                            text = track.title,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
                     }
 
-                    // Clickable title-only branch pills positioned directly over each track
-                    val minTrackWidthPx = with(density) { 36.dp.toPx() }
-                    val basePillShiftPx = with(density) { 56.dp.toPx() }
-                    val maxPillXMarginPx = with(density) { 140.dp.toPx() }
-                    val pillCenterYShiftPx = with(density) { 20.dp.toPx() }
-                    model.tracks.forEach { track ->
-                        val startX = xForMs(track.startEpochMs)
-                        val endX = xForMs(track.endEpochMs).coerceAtLeast(startX + minTrackWidthPx)
-                        val midX = if (track.laneIndex == 0) {
-                            (endX - basePillShiftPx).coerceAtLeast(leftPadPx)
-                        } else {
-                            ((startX + endX) / 2f).coerceIn(leftPadPx, totalWidthPx - maxPillXMarginPx)
-                        }
-                        val pillCenterY = yForLane(track.laneIndex) - pillCenterYShiftPx
-
-                        val isDeleted = track.status == TimelineBranchStatus.MERGED_DELETED ||
-                            track.status == TimelineBranchStatus.CLOSED_DELETED
-                        val accent = when (track.status) {
-                            TimelineBranchStatus.BASE -> laneColors[0]
-                            TimelineBranchStatus.MERGED,
-                            TimelineBranchStatus.MERGED_DELETED -> extra.successAccent
-                            TimelineBranchStatus.CLOSED_DELETED -> onSurfaceVariant
-                            TimelineBranchStatus.ACTIVE -> laneColors[track.colorIndex % laneColors.size]
-                        }
-
+                    // Badges row aligned below title so long branch names never clip badges
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDeleted) 0.90f else 0.97f),
-                            tonalElevation = 2.dp,
-                            shadowElevation = 1.dp,
-                            modifier = Modifier
-                                .offset {
-                                    IntOffset(
-                                        (midX - 40.dp.toPx()).roundToInt().coerceAtLeast(8),
-                                        (pillCenterY - 12.dp.toPx()).roundToInt().coerceAtLeast(24),
-                                    )
-                                }
-                                .minimumInteractiveComponentSize()
-                                .border(
-                                    width = if (track.isCurrentHead) 1.5.dp else 1.dp,
-                                    color = accent.copy(alpha = if (isDeleted) 0.55f else 0.85f),
-                                    shape = RoundedCornerShape(999.dp),
-                                )
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { onTrackClick(track) }
-                                .testTag("timeline_track_${track.title}"),
+                            shape = RoundedCornerShape(6.dp),
+                            color = accentColor.copy(alpha = 0.14f),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                if (track.status == TimelineBranchStatus.CLOSED_DELETED) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Closed or deleted",
-                                        tint = accent,
-                                        modifier = Modifier.size(11.dp),
-                                    )
+                            Text(
+                                text = track.status.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = if (track.status == TimelineBranchStatus.CLOSED_DELETED) {
+                                    onSurfaceVariant
                                 } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(accent.copy(alpha = if (isDeleted) 0.65f else 1f)),
-                                    )
-                                }
+                                    accentColor
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+
+                        if (track.isCurrentHead) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
                                 Text(
-                                    text = track.title,
+                                    text = "HEAD",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+
+                        if (pr != null) {
+                            val prPrefix = if (pr.isGitLab) "!" else "#"
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = prColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, prColor.copy(alpha = 0.35f)),
+                            ) {
+                                Text(
+                                    text = "$prPrefix${pr.number}",
                                     fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (track.isCurrentHead || track.laneIndex == 0) FontWeight.Bold else FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDeleted) 0.78f else 1f),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = prColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // Row 2: Full timestamps + target base branch
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TimestampItem(
+                                label = "Started",
+                                value = startedFormatted,
+                            )
+                            TimestampItem(
+                                label = endLabel,
+                                value = endedFormatted,
+                            )
+                        }
+
+                        if (track.status != TimelineBranchStatus.BASE && track.baseBranchName.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "into",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = onSurfaceVariant,
+                                )
+                                Text(
+                                    text = track.baseBranchName,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                track.pullRequest?.let { pr ->
-                                    if (pr.state == PullRequestState.OPEN) {
-                                        Text(
-                                            text = if (pr.isGitLab) "!${pr.number}" else "#${pr.number}",
-                                            fontSize = 9.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                }
                             }
+                        }
+                    }
+                }
+
+                // Row 3: Commit count & expandable commit history
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+
+                val commitCountText = when (sortedCommits.size) {
+                    0 -> "No commits"
+                    1 -> "1 commit"
+                    else -> "${sortedCommits.size} commits"
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable(
+                            enabled = sortedCommits.isNotEmpty(),
+                            onClick = onToggleExpand,
+                        )
+                        .padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Commit,
+                            contentDescription = null,
+                            tint = onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = commitCountText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (sortedCommits.isNotEmpty()) {
+                        IconButton(
+                            onClick = onToggleExpand,
+                            modifier = Modifier.testTag("timeline_expand_${track.title}"),
+                        ) {
+                            Icon(
+                                imageVector = if (isExpanded) {
+                                    Icons.Rounded.ExpandLess
+                                } else {
+                                    Icons.Rounded.ExpandMore
+                                },
+                                contentDescription = if (isExpanded) {
+                                    "Collapse commits for ${track.title}"
+                                } else {
+                                    "Expand commits for ${track.title}"
+                                },
+                                tint = onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = isExpanded && sortedCommits.isNotEmpty(),
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        sortedCommits.forEach { commit ->
+                            BranchCommitRow(
+                                commit = commit,
+                                accentColor = accentColor,
+                                commitDateFormatter = commitDateFormatter,
+                            )
                         }
                     }
                 }
@@ -507,36 +640,118 @@ fun BranchTimelineMap(
 }
 
 @Composable
-private fun LegendItem(
+private fun TimestampItem(
     label: String,
-    color: Color,
-    dashed: Boolean,
-    ring: Boolean = false,
+    value: String,
 ) {
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Canvas(modifier = Modifier.size(width = 16.dp, height = 10.dp)) {
-            val y = size.height / 2f
-            if (ring) {
-                drawCircle(color = color, radius = 4.dp.toPx(), center = Offset(size.width / 2f, y), style = Stroke(width = 1.6.dp.toPx()))
-            } else {
-                drawLine(
-                    color = color,
-                    start = Offset(0f, y),
-                    end = Offset(size.width, y),
-                    strokeWidth = 2.4.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    pathEffect = if (dashed) PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f) else null,
+        Icon(
+            imageVector = Icons.Rounded.Schedule,
+            contentDescription = null,
+            tint = onSurfaceVariant.copy(alpha = 0.7f),
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = "$label:",
+            style = MaterialTheme.typography.labelSmall,
+            color = onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Medium,
+            ),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun BranchCommitRow(
+    commit: CommitItem,
+    accentColor: Color,
+    commitDateFormatter: SimpleDateFormat,
+) {
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val formattedTime = remember(commit.commitTimeEpochMs, commitDateFormatter) {
+        formatEpoch(commit.commitTimeEpochMs, commitDateFormatter)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = accentColor.copy(alpha = 0.14f),
+                ) {
+                    Text(
+                        text = commit.sha.take(7),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = accentColor,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+
+                Text(
+                    text = commit.shortMessage.ifBlank { "(no message)" },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = commit.authorName.ifBlank { "Unknown author" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = formattedTime,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = onSurfaceVariant,
+                    maxLines = 1,
                 )
             }
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
     }
+}
+
+private fun formatEpoch(epochMs: Long, formatter: SimpleDateFormat): String {
+    if (epochMs <= 0L) return "—"
+    return formatter.format(Date(epochMs))
 }

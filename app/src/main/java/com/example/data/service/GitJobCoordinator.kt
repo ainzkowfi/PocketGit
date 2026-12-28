@@ -132,17 +132,19 @@ class GitJobCoordinator(
                     var safNote = ""
                     val workspaceRoot = branchMirrorStore.getWorkspaceRoot()
                     if (workspaceRoot != null) {
-                        val exportedCount = autoExportToWorkspace(
+                        val exported = autoExportToWorkspace(
                             repo = entity,
+                            branchFullName = "refs/heads/$currentBr",
                             branchShortName = currentBr,
+                            exportRef = "refs/heads/$currentBr",
                             workspaceTreeUri = workspaceRoot.treeUri,
                             workspaceSubfolderName = workspaceRoot.rootFolderName,
                             forceFull = true,
                             isActiveCheck = { isActive },
                         )
-                        if (exportedCount != null) {
+                        if (exported != null) {
                             repositoryDao.update(entity.copy(lastSyncedCommitSha = headSha, safAccessLost = false))
-                            safNote = " · $exportedCount files saved to working directory"
+                            safNote = " · ${exported.first} files saved to working directory"
                         } else {
                             safNote = " (working directory export failed)"
                         }
@@ -251,18 +253,101 @@ class GitJobCoordinator(
                     var safSynced = 0
                     var safLost = repo.safAccessLost
                     val workspaceRoot = branchMirrorStore.getWorkspaceRoot()
+                    var branchesUpdated = 0
+                    var branchesUpToDate = 0
                     if (!outcome.hasConflicts && workspaceRoot != null) {
-                        val exported = autoExportToWorkspace(
-                            repo = repo.copy(headCommitSha = outcome.newHeadSha),
-                            branchShortName = repo.currentBranch,
-                            workspaceTreeUri = workspaceRoot.treeUri,
-                            workspaceSubfolderName = workspaceRoot.rootFolderName,
-                            forceFull = false,
-                            isActiveCheck = { isActive },
-                        )
-                        if (exported != null) {
-                            safSynced = exported
-                            safLost = false
+                        val repoDir = File(repo.localPath)
+                        val updatedRepo = repo.copy(headCommitSha = outcome.newHeadSha)
+
+                        // Fetch all remote branches so new or updated non-current branches appear locally
+                        if (repo.remoteUrl.isNotBlank() && isActive) {
+                            updateRunning(repo.repoId, repo.displayName, JobOperation.FETCH, "Fetching all branches…", null, null)
+                            gitRepo.fetchRepo(
+                                repoId = repo.repoId,
+                                repoDir = repoDir,
+                                remoteUrl = repo.remoteUrl,
+                                authKeyId = repo.authKeyId,
+                                isActive = { isActive },
+                                onProgress = { p ->
+                                    updateRunning(repo.repoId, repo.displayName, JobOperation.FETCH, p.taskTitle, p.detail, p.fraction)
+                                },
+                            )
+                        }
+
+                        val overviews = (gitRepo.getBranchesOverview(repoDir) as? GitResult.Success)?.data.orEmpty()
+                        val branchesToSync = if (overviews.isNotEmpty()) {
+                            overviews
+                        } else {
+                            // Fallback: at least sync current branch
+                            emptyList()
+                        }
+
+                        if (branchesToSync.isEmpty()) {
+                            val exported = autoExportToWorkspace(
+                                repo = updatedRepo,
+                                branchFullName = "refs/heads/${repo.currentBranch}",
+                                branchShortName = repo.currentBranch,
+                                exportRef = "refs/heads/${repo.currentBranch}",
+                                workspaceTreeUri = workspaceRoot.treeUri,
+                                workspaceSubfolderName = workspaceRoot.rootFolderName,
+                                forceFull = false,
+                                isActiveCheck = { isActive },
+                            )
+                            if (exported != null) {
+                                if (exported.second) branchesUpToDate++ else {
+                                    branchesUpdated++
+                                    safSynced += exported.first
+                                }
+                                safLost = false
+                            }
+                        } else {
+                            var anyFailed = false
+                            branchesToSync.forEachIndexed { idx, item ->
+                                if (!isActive) return@forEachIndexed
+                                val b = item.branch
+                                val remoteShort = b.shortName
+                                    .removePrefix("origin/")
+                                    .removePrefix("refs/remotes/origin/")
+                                    .removePrefix("refs/heads/")
+                                val exportRef = when {
+                                    b.isRemote -> b.fullName
+                                    b.isCurrent -> b.fullName
+                                    item.aheadCount > 0 -> b.fullName
+                                    !item.remoteHeadSha.isNullOrBlank() -> "refs/remotes/origin/$remoteShort"
+                                    else -> b.fullName
+                                }
+                                updateRunning(
+                                    repo.repoId,
+                                    repo.displayName,
+                                    JobOperation.SAF_SYNC,
+                                    "Syncing branch ${idx + 1}/${branchesToSync.size}: ${b.shortName}",
+                                    null,
+                                    null,
+                                )
+                                val exported = autoExportToWorkspace(
+                                    repo = updatedRepo,
+                                    branchFullName = b.fullName,
+                                    branchShortName = b.shortName,
+                                    exportRef = exportRef,
+                                    workspaceTreeUri = workspaceRoot.treeUri,
+                                    workspaceSubfolderName = workspaceRoot.rootFolderName,
+                                    forceFull = false,
+                                    isActiveCheck = { isActive },
+                                )
+                                if (exported != null) {
+                                    if (exported.second) {
+                                        branchesUpToDate++
+                                    } else {
+                                        branchesUpdated++
+                                        safSynced += exported.first
+                                    }
+                                } else {
+                                    anyFailed = true
+                                }
+                            }
+                            if (!anyFailed || branchesUpdated > 0 || branchesUpToDate > 0) {
+                                safLost = false
+                            }
                         }
                     } else if (!outcome.hasConflicts && !outcome.upToDate && repo.syncMode == RepositoryEntity.SYNC_MODE_MIRROR_TO_SAF && !repo.safTreeUri.isNullOrBlank()) {
                         updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Syncing updated files…", null, null)
@@ -294,19 +379,28 @@ class GitJobCoordinator(
                             lastFetchedEpochMs = System.currentTimeMillis(),
                         ),
                     )
+                    val branchSummary = buildString {
+                        if (branchesUpdated > 0) append("$branchesUpdated branch(es) updated")
+                        if (branchesUpToDate > 0) {
+                            if (isNotEmpty()) append(", ")
+                            append("$branchesUpToDate up to date")
+                        }
+                    }
                     val summary = when {
                         outcome.hasConflicts -> "${outcome.conflictedPaths.size} merge conflict(s) — open Changes to resolve"
                         outcome.upToDate -> {
-                            if (workspaceRoot != null && safSynced > 0) "Up to date · $safSynced files in working directory"
+                            if (workspaceRoot != null && branchSummary.isNotEmpty()) "Up to date · $branchSummary"
                             else "Already up to date"
                         }
                         outcome.merged -> {
-                            val filePart = if (safSynced > 0) " · $safSynced files synced" else ""
-                            "Merged ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
+                            val extraPart = if (branchSummary.isNotEmpty()) " · $branchSummary"
+                            else if (safSynced > 0) " · $safSynced files synced" else ""
+                            "Merged ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$extraPart"
                         }
                         else -> {
-                            val filePart = if (safSynced > 0) " · $safSynced files synced" else ""
-                            "Pulled ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$filePart"
+                            val extraPart = if (branchSummary.isNotEmpty()) " · $branchSummary"
+                            else if (safSynced > 0) " · $safSynced files synced" else ""
+                            "Pulled ${outcome.commitsPulled.coerceAtLeast(1)} commit(s)$extraPart"
                         }
                     }
                     log(repo.repoId, "PULL", "SUCCESS", summary, outcome.oldHeadSha, outcome.newHeadSha, outcome.changedPaths.size, System.currentTimeMillis() - startMs)
@@ -479,21 +573,25 @@ class GitJobCoordinator(
         )
     }
 
+    /**
+     * Exports a single branch into `<workspace>/<repo>/<branch>/` and upserts its [BranchMirrorLink].
+     * Returns `(filesCount, skippedUnchanged)` on success, or `null` on failure.
+     */
     private suspend fun autoExportToWorkspace(
         repo: RepositoryEntity,
+        branchFullName: String,
         branchShortName: String,
+        exportRef: String,
         workspaceTreeUri: String,
         workspaceSubfolderName: String,
         forceFull: Boolean,
         isActiveCheck: () -> Boolean,
-    ): Int? {
-        val branchFullName = "refs/heads/$branchShortName"
+    ): Pair<Int, Boolean>? {
         val existingLink = branchMirrorStore.linksForRepo(repo.repoId)[branchFullName]
-        updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Updating working directory…", null, null)
         return when (
             val res = safSyncEngine.exportBranchTreeToSaf(
                 repoDir = File(repo.localPath),
-                branchFullName = branchFullName,
+                branchFullName = exportRef,
                 branchShortName = branchShortName,
                 parentTreeUri = Uri.parse(workspaceTreeUri),
                 repoFolderName = repo.displayName,
@@ -521,7 +619,7 @@ class GitJobCoordinator(
                         repoFolderName = res.data.repoFolderName,
                     ),
                 )
-                if (res.data.skippedUnchanged) 0 else res.data.filesExported
+                res.data.filesExported to res.data.skippedUnchanged
             }
             is GitResult.Failure -> null
         }

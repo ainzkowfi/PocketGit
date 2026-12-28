@@ -229,7 +229,12 @@ class SafSyncEngineImpl(
         val cleanRepoFolder = repoFolderName
             ?.let { sanitizeFolderName(it.replace('/', '-')) }
             ?.takeIf { it.isNotBlank() }
-        val branchFolderName = sanitizeFolderName(branchShortName.replace('/', '-')) ?: "branch"
+        val cleanBranchLabel = branchShortName
+            .removePrefix("refs/remotes/origin/")
+            .removePrefix("refs/heads/")
+            .removePrefix("origin/")
+            .ifBlank { "branch" }
+        val branchFolderName = sanitizeFolderName(cleanBranchLabel.replace('/', '-')) ?: "branch"
         val segments = listOfNotNull(cleanWorkspaceFolder, cleanRepoFolder, branchFolderName)
 
         val dirResult = ensureNestedDirDocId(parentTreeUri, segments)
