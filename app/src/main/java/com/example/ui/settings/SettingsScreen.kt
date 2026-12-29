@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -68,10 +70,12 @@ import com.example.core.security.CredentialVault
 import com.example.core.security.RemoteProviderType
 import com.example.core.security.SavedCredential
 import com.example.data.remote.RemoteHostApiClient
+import com.example.data.sync.WorkspaceRoot
 import com.example.data.update.AppUpdateManager
 import com.example.data.update.AppUpdateState
 import com.example.data.worker.PeriodicFetchWorker
 import com.example.ui.browser.AddTokenDialog
+import com.example.ui.repos.WorkspaceDirectoryBanner
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PocketGitThemeTokens
 import com.example.ui.theme.ThemeMode
@@ -87,6 +91,9 @@ fun SettingsScreen(
     credentials: List<SavedCredential>,
     syncLogs: List<SyncLogEntity>,
     reposRootDir: File,
+    repoCount: Int,
+    workspaceRoot: WorkspaceRoot?,
+    onPickWorkspaceFolder: () -> Unit,
     vault: CredentialVault,
     apiClient: RemoteHostApiClient,
     updateManager: AppUpdateManager,
@@ -122,6 +129,16 @@ fun SettingsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // Shared Working Directory
+            item {
+                val repoSummary = "$repoCount ${if (repoCount == 1) "repo" else "repos"}"
+                WorkspaceDirectoryBanner(
+                    workspaceRoot = workspaceRoot,
+                    statusSummary = repoSummary,
+                    onPickWorkspaceFolder = onPickWorkspaceFolder,
+                )
+            }
+
             // Git Author Identity
             item {
                 SettingsSectionCard(icon = Icons.Rounded.Person, title = "Git Author Identity") {
@@ -524,58 +541,75 @@ fun SettingsScreen(
                 }
             }
 
-            // Recent Activity Logs
+            // Recent Sync Activity
             item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(top = 4.dp),
+                val recentLogs = remember(syncLogs) { syncLogs.take(15) }
+                SettingsSectionCard(
+                    icon = Icons.Rounded.History,
+                    title = if (syncLogs.isEmpty()) "Recent Sync Activity" else "Recent Sync Activity (${recentLogs.size})",
                 ) {
-                    Icon(Icons.Rounded.History, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Text("Recent Sync Activity", style = MaterialTheme.typography.titleMedium)
-                }
-            }
-            if (syncLogs.isEmpty()) {
-                item {
-                    Text(
-                        "No sync operations recorded yet.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                items(syncLogs.take(15), key = { it.id }) { log ->
-                    val statusColor = when (log.status) {
-                        "SUCCESS" -> extra.successAccent
-                        "FAILED" -> MaterialTheme.colorScheme.error
-                        else -> extra.conflictAccent
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                    if (recentLogs.isEmpty()) {
+                        Text(
+                            "No sync operations recorded yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
                         Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState())
+                                .testTag("settings_sync_history_scroll"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    "${log.operation} · ${log.status}",
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = statusColor,
-                                )
-                                Text(
-                                    TimeFormatter.relative(log.timestampEpochMs),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            recentLogs.forEach { log ->
+                                val statusColor = when (log.status) {
+                                    "SUCCESS" -> extra.successAccent
+                                    "FAILED" -> MaterialTheme.colorScheme.error
+                                    else -> extra.conflictAccent
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                "${log.operation} · ${log.status}",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusColor,
+                                            )
+                                            Text(
+                                                TimeFormatter.relative(log.timestampEpochMs),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        Text(
+                                            log.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
-                            Text(log.message, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (syncLogs.size > recentLogs.size) {
+                            Text(
+                                text = "Showing latest ${recentLogs.size} entries",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }

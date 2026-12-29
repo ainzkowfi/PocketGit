@@ -33,6 +33,7 @@ enum class JobOperation(val label: String) {
     SAF_SCAN("Scanning folder"),
     SAF_SYNC("Syncing folder"),
     COMMIT("Committing"),
+    APPLY_PATCH("Applying patch"),
 }
 
 sealed class RepoJobState {
@@ -193,6 +194,13 @@ data class PullOutcome(
     val merged: Boolean = false,
     val hasConflicts: Boolean = false,
     val conflictedPaths: List<String> = emptyList(),
+)
+
+data class PatchApplyOutcome(
+    val filesChanged: List<String>,
+    val commitSha: String?,
+    val pushed: Boolean = false,
+    val pushSummary: String? = null,
 )
 
 enum class ConflictResolution {

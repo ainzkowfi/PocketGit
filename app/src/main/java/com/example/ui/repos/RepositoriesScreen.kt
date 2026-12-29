@@ -4,8 +4,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +45,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,7 +60,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -115,17 +113,16 @@ fun RepositoriesScreen(
     branchCounts: Map<String, Int>,
     branchOverviews: Map<String, List<BranchOverviewItem>>,
     mirrorLinks: List<BranchMirrorLink>,
-    workspaceRoot: WorkspaceRoot?,
     syncingBranchKey: String?,
     syncingBranchProgress: GitProgress?,
     onSyncBranchMirror: (RepositoryEntity, BranchMirrorLink) -> Unit,
     onUnlinkBranchMirror: (BranchMirrorLink) -> Unit,
-    onPickWorkspaceFolder: () -> Unit,
     onRepoClick: (RepositoryEntity) -> Unit,
     onOpenBranch: (RepositoryEntity, String) -> Unit,
     onOpenBranchesTab: (RepositoryEntity) -> Unit,
     onPull: (RepositoryEntity) -> Unit,
     onFetch: (RepositoryEntity) -> Unit,
+    onApplyPatch: (RepositoryEntity) -> Unit,
     onOpenSafSync: (RepositoryEntity) -> Unit,
     onRelinkFolder: (RepositoryEntity) -> Unit,
     onViewLogs: (RepositoryEntity) -> Unit,
@@ -137,7 +134,6 @@ fun RepositoriesScreen(
 ) {
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var fabExpanded by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
 
     val linksByRepo = remember(mirrorLinks) {
@@ -248,30 +244,11 @@ fun RepositoriesScreen(
                                 .map { repo to it }
                         }
                 }
-                val modifiedTotal = repos.sumOf { it.changedFilesCount }
-                val behindRepos = repos.count { it.behindCount > 0 }
-                val summaryText = buildString {
-                    append("${repos.size} ${if (repos.size == 1) "repo" else "repos"}")
-                    if (modifiedTotal > 0) append(" · $modifiedTotal modified")
-                    if (behindRepos > 0) append(" · $behindRepos behind")
-                    if (otherBranchEntries.isNotEmpty()) {
-                        append(" · ${otherBranchEntries.size} extra ${if (otherBranchEntries.size == 1) "branch" else "branches"}")
-                    }
-                }
-
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    item(key = "workspace_banner") {
-                        WorkspaceDirectoryBanner(
-                            workspaceRoot = workspaceRoot,
-                            statusSummary = summaryText,
-                            onPickWorkspaceFolder = onPickWorkspaceFolder,
-                        )
-                    }
-
                     if (filtered.isNotEmpty()) {
                         item(key = "section_repos") {
                             ReposSectionHeader(
@@ -300,6 +277,7 @@ fun RepositoriesScreen(
                             onOpenBranchesTab = { onOpenBranchesTab(repo) },
                             onPull = { onPull(repo) },
                             onFetch = { onFetch(repo) },
+                            onApplyPatch = { onApplyPatch(repo) },
                             onRelinkFolder = { onRelinkFolder(repo) },
                             onViewLogs = { onViewLogs(repo) },
                             onDelete = { pendingDelete = repo },
@@ -353,99 +331,33 @@ fun RepositoriesScreen(
             }
         }
 
-        // Expressive expandable FAB menu
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        // Direct Clone HTTPS URL FAB
+        Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(end = 16.dp, bottom = 16.dp),
         ) {
-            AnimatedVisibility(
-                visible = fabExpanded,
-                enter = fadeIn() + scaleIn(initialScale = 0.85f),
-                exit = fadeOut() + scaleOut(targetScale = 0.85f),
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            tonalElevation = 4.dp,
-                        ) {
-                            Text(
-                                text = "Browse GitHub / GitLab",
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            )
-                        }
-                        SmallFloatingActionButton(
-                            onClick = {
-                                fabExpanded = false
-                                onOpenBrowser()
-                            },
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier.testTag("fab_browse_remote"),
-                        ) {
-                            Icon(Icons.Rounded.Explore, contentDescription = "Browse remote repositories")
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            tonalElevation = 4.dp,
-                        ) {
-                            Text(
-                                text = "Clone HTTPS URL",
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            )
-                        }
-                        SmallFloatingActionButton(
-                            onClick = {
-                                fabExpanded = false
-                                onOpenCloneSheet()
-                            },
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.testTag("fab_clone_url"),
-                        ) {
-                            Icon(Icons.Rounded.CloudDownload, contentDescription = "Clone HTTPS repository")
-                        }
-                    }
-                }
-            }
-
             if (repos.isEmpty()) {
                 FloatingActionButton(
-                    onClick = { fabExpanded = !fabExpanded },
-                    modifier = Modifier.testTag("repos_fab_menu"),
+                    onClick = onOpenCloneSheet,
+                    modifier = Modifier.testTag("fab_clone_url"),
                 ) {
                     Icon(
-                        imageVector = if (fabExpanded) Icons.Rounded.Close else Icons.Rounded.Add,
-                        contentDescription = "Add repository",
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Clone HTTPS URL",
                     )
                 }
             } else {
                 ExtendedFloatingActionButton(
-                    onClick = { fabExpanded = !fabExpanded },
+                    onClick = onOpenCloneSheet,
                     icon = {
                         Icon(
-                            imageVector = if (fabExpanded) Icons.Rounded.Close else Icons.Rounded.Add,
+                            imageVector = Icons.Rounded.Add,
                             contentDescription = null,
                         )
                     },
-                    text = { Text(if (fabExpanded) "Close" else "Clone") },
-                    modifier = Modifier.testTag("repos_fab_menu"),
+                    text = { Text("Clone") },
+                    modifier = Modifier.testTag("fab_clone_url"),
                 )
             }
         }
@@ -526,6 +438,7 @@ private fun RepoCard(
     onOpenBranchesTab: () -> Unit,
     onPull: () -> Unit,
     onFetch: () -> Unit,
+    onApplyPatch: () -> Unit,
     onRelinkFolder: () -> Unit,
     onViewLogs: () -> Unit,
     onDelete: () -> Unit,
@@ -789,6 +702,15 @@ private fun RepoCard(
                                 menuExpanded = false
                                 onFetch()
                             },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Apply patch") },
+                            leadingIcon = { Icon(Icons.Rounded.UploadFile, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onApplyPatch()
+                            },
+                            modifier = Modifier.testTag("repo_apply_patch_menu_${repo.repoId}"),
                         )
                         DropdownMenuItem(
                             text = { Text("Manage branches") },

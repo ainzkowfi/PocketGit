@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -153,6 +154,7 @@ fun RepoDetailScreen(
     onBack: () -> Unit,
     onPull: () -> Unit,
     onPush: () -> Unit,
+    onApplyPatch: () -> Unit,
     onScanSafConflicts: () -> Unit,
     onOpenCommitDiff: (CommitItem) -> Unit,
     onOpenWorkingDiff: (String, Boolean) -> Unit,
@@ -1084,6 +1086,7 @@ fun RepoDetailScreen(
                             showStashSheet = true
                         }
                     },
+                    onApplyPatch = onApplyPatch,
                     onOpenConflictResolver = { showConflictSheet = true },
                     onDiscardAll = { confirmDiscardAll = true },
                     onDiscardFile = { path -> confirmDiscardFilePath = path },
@@ -1530,13 +1533,35 @@ fun RepoDetailScreen(
 
     confirmDeleteBranchItem?.let { item ->
         val b = item.branch
+        val normalizedShort = b.shortName
+            .removePrefix("refs/remotes/origin/")
+            .removePrefix("refs/heads/")
+            .removePrefix("origin/")
+        val matchingLinks = repoMirrorLinks.values.filter { link ->
+            link.branchFullName == b.fullName ||
+                link.branchShortName
+                    .removePrefix("refs/remotes/origin/")
+                    .removePrefix("refs/heads/")
+                    .removePrefix("origin/")
+                    .equals(normalizedShort, ignoreCase = true)
+        }
+        val willRemoveLocalFolder = matchingLinks.isNotEmpty() || workspaceRoot != null
+
         AlertDialog(
             onDismissRequest = { confirmDeleteBranchItem = null },
             title = { Text(if (b.isRemote) "Delete remote branch?" else "Delete local branch?") },
             text = {
                 Text(
-                    if (b.isRemote) "This deletes \"${b.shortName}\" on origin. Other collaborators will no longer see it."
-                    else "This deletes local branch \"${b.shortName}\" from this device. Unmerged local commits may be lost.",
+                    buildString {
+                        if (b.isRemote) {
+                            append("This deletes \"${b.shortName}\" on origin. Other collaborators will no longer see it.")
+                        } else {
+                            append("This deletes local branch \"${b.shortName}\" from this device. Unmerged local commits may be lost.")
+                        }
+                        if (willRemoveLocalFolder) {
+                            append("\n\nIts local branch folder in your working directory will also be deleted.")
+                        }
+                    },
                 )
             },
             confirmButton = {
@@ -1551,12 +1576,69 @@ fun RepoDetailScreen(
                             }
                             when (res) {
                                 is GitResult.Success -> {
+                                    var deletedLocalFolder = false
+                                    var folderError: String? = null
+                                    val handledTargets = mutableSetOf<String>()
+
+                                    // 1) Delete any explicitly linked branch mirror folder(s)
+                                    for (link in matchingLinks) {
+                                        val parentUri = Uri.parse(link.parentTreeUri)
+                                        val wsSubfolder = if (workspaceRoot?.treeUri == link.parentTreeUri) {
+                                            workspaceRoot?.rootFolderName
+                                        } else {
+                                            null
+                                        }
+                                        val targetRepoFolder = link.repoFolderName.ifBlank { repo.displayName }
+                                        val key = "${link.parentTreeUri}|$wsSubfolder|$targetRepoFolder|${link.subfolderName}".lowercase()
+                                        if (handledTargets.add(key)) {
+                                            when (
+                                                val delRes = safSyncEngine.deleteBranchFolderFromSaf(
+                                                    parentTreeUri = parentUri,
+                                                    branchShortName = b.shortName,
+                                                    repoFolderName = targetRepoFolder,
+                                                    workspaceSubfolderName = wsSubfolder,
+                                                    explicitSubfolderName = link.subfolderName.takeIf { it.isNotBlank() },
+                                                )
+                                            ) {
+                                                is GitResult.Success -> if (delRes.data) deletedLocalFolder = true
+                                                is GitResult.Failure -> folderError = delRes.error.message
+                                            }
+                                        }
+                                        branchMirrorStore.remove(repo.repoId, link.branchFullName)
+                                    }
+
+                                    // 2) Fallback: also check the shared working directory even if no link metadata existed
+                                    val ws = workspaceRoot
+                                    if (ws != null) {
+                                        val fallbackKey = "${ws.treeUri}|${ws.rootFolderName}|${repo.displayName}|$normalizedShort".lowercase()
+                                        if (handledTargets.add(fallbackKey)) {
+                                            when (
+                                                val delRes = safSyncEngine.deleteBranchFolderFromSaf(
+                                                    parentTreeUri = Uri.parse(ws.treeUri),
+                                                    branchShortName = b.shortName,
+                                                    repoFolderName = repo.displayName,
+                                                    workspaceSubfolderName = ws.rootFolderName,
+                                                )
+                                            ) {
+                                                is GitResult.Success -> if (delRes.data) deletedLocalFolder = true
+                                                is GitResult.Failure -> if (folderError == null) folderError = delRes.error.message
+                                            }
+                                        }
+                                    }
+
+                                    // Ensure the deleted ref itself has no stale mirror record
                                     branchMirrorStore.remove(repo.repoId, b.fullName)
                                     refreshStatusAndBranches()
                                     if (historyBranchRef == b.fullName) {
                                         historyBranchRef = "refs/heads/${repo.currentBranch}"
                                     }
-                                    onNotify("Deleted ${b.shortName}")
+
+                                    val msg = when {
+                                        deletedLocalFolder -> "Deleted ${b.shortName} and its local folder"
+                                        folderError != null -> "Deleted ${b.shortName} ($folderError)"
+                                        else -> "Deleted ${b.shortName}"
+                                    }
+                                    onNotify(msg)
                                 }
                                 is GitResult.Failure -> onNotify(res.error.message)
                             }
@@ -1907,6 +1989,7 @@ private fun ChangesTabContent(
     onCommitMessageChange: (String) -> Unit,
     onScanSafConflicts: () -> Unit,
     onOpenStash: () -> Unit,
+    onApplyPatch: () -> Unit,
     onOpenConflictResolver: () -> Unit,
     onDiscardAll: () -> Unit,
     onDiscardFile: (String) -> Unit,
@@ -1987,27 +2070,52 @@ private fun ChangesTabContent(
                     OutlinedButton(
                         onClick = onOpenStash,
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
                             .testTag("open_stash_sheet_button"),
                     ) {
-                        Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (stashCount > 0) "Stash ($stashCount)" else "Stash", fontSize = 12.sp)
+                        Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (stashCount > 0) "Stash ($stashCount)" else "Stash",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onApplyPatch,
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("detail_apply_patch_button"),
+                    ) {
+                        Icon(Icons.Rounded.UploadFile, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (status.isClean) "Apply patch" else "Patch",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     if (!status.isClean) {
                         OutlinedButton(
                             onClick = onDiscardAll,
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("discard_all_button"),
                         ) {
-                            Icon(Icons.Rounded.RestoreFromTrash, null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Discard all", fontSize = 12.sp)
+                            Icon(Icons.Rounded.RestoreFromTrash, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Discard", fontSize = 12.sp, maxLines = 1)
                         }
                     }
                 }

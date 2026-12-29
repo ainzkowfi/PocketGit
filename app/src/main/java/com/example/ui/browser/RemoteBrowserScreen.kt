@@ -22,7 +22,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import android.content.ClipboardManager
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
@@ -261,14 +260,6 @@ fun RemoteBrowserScreen(
         TopAppBar(
             title = { Text("Browse Remotes", style = MaterialTheme.typography.headlineSmall) },
             actions = {
-                if (matchingCreds.isNotEmpty()) {
-                    IconButton(
-                        onClick = { showAddTokenDialog = true },
-                        modifier = Modifier.testTag("browser_add_token_button"),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "Connect account token")
-                    }
-                }
                 if (selectedCredId != null) {
                     IconButton(onClick = { loadRepos(reset = true) }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh repositories")

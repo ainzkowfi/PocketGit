@@ -206,6 +206,90 @@ class SafSyncEngineImpl(
     }
 
     /**
+     * Deletes an exported branch folder located at
+     * `<parentTreeUri>/<workspaceSubfolderName?>/<repoFolderName?>/<branchFolderName>/` if it exists.
+     * Returns `true` if a folder was found and deleted, `false` if no matching folder existed.
+     */
+    suspend fun deleteBranchFolderFromSaf(
+        parentTreeUri: Uri,
+        branchShortName: String,
+        repoFolderName: String? = null,
+        workspaceSubfolderName: String? = null,
+        explicitSubfolderName: String? = null,
+    ): GitResult<Boolean> = withContext(Dispatchers.IO) {
+        val cleanWorkspaceFolder = workspaceSubfolderName
+            ?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?.takeIf { it.isNotBlank() }
+        val cleanRepoFolder = repoFolderName
+            ?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?.takeIf { it.isNotBlank() }
+        val cleanBranchLabel = branchShortName
+            .removePrefix("refs/remotes/origin/")
+            .removePrefix("refs/heads/")
+            .removePrefix("origin/")
+        val branchFolderName = explicitSubfolderName
+            ?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?.takeIf { it.isNotBlank() }
+            ?: cleanBranchLabel.takeIf { it.isNotBlank() }?.let { sanitizeFolderName(it.replace('/', '-')) }
+            ?: return@withContext GitResult.Success(false)
+
+        val segments = listOfNotNull(cleanWorkspaceFolder, cleanRepoFolder, branchFolderName)
+        if (segments.isEmpty()) return@withContext GitResult.Success(false)
+
+        try {
+            val treeRootDocId = DocumentsContract.getTreeDocumentId(parentTreeUri)
+            var currentDocId = treeRootDocId
+
+            for (folderName in segments) {
+                val existingChild = queryChildren(parentTreeUri, currentDocId).values
+                    .firstOrNull { it.isDirectory && it.name.equals(folderName, ignoreCase = true) }
+                    ?: return@withContext GitResult.Success(false)
+                currentDocId = existingChild.documentId
+            }
+
+            // Safety guard: never delete the SAF tree root itself
+            if (currentDocId == treeRootDocId) {
+                return@withContext GitResult.Success(false)
+            }
+
+            val deleted = deleteDirectoryRecursively(parentTreeUri, currentDocId)
+            GitResult.Success(deleted)
+        } catch (se: SecurityException) {
+            GitResult.Failure(GitError.SafPermissionLost("Working directory permission expired. Could not delete local branch folder."))
+        } catch (t: Throwable) {
+            GitResult.Failure(GitError.SafPermissionLost("Couldn't delete local branch folder: ${t.message ?: "storage error."}"))
+        }
+    }
+
+    private fun deleteDirectoryRecursively(treeUri: Uri, docId: String): Boolean {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        try {
+            if (DocumentsContract.deleteDocument(resolver, docUri)) return true
+        } catch (_: Exception) {
+            // Fall through to manual recursive child deletion for providers that reject non-empty dir delete
+        }
+        val children = queryChildren(treeUri, docId).values
+        for (child in children) {
+            if (child.isDirectory) {
+                deleteDirectoryRecursively(treeUri, child.documentId)
+            } else {
+                try {
+                    DocumentsContract.deleteDocument(
+                        resolver,
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId),
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return try {
+            DocumentsContract.deleteDocument(resolver, docUri)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Exports (or updates) the tracked files of a specific Git branch straight from its commit tree
      * into `<workspaceTreeUri>/<repoFolder>/<branchFolder>/` strictly through [parentTreeUri].
      * When [skipIfCommitShaEquals] matches the target commit SHA and the branch folder is non-empty,

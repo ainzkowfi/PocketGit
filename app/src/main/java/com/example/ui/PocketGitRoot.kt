@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -15,10 +16,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.FolderCopy
@@ -72,6 +77,7 @@ import com.example.data.update.AppUpdateState
 import com.example.domain.model.GitProgress
 import com.example.ui.browser.RemoteBrowserScreen
 import com.example.ui.components.GlobalJobBanner
+import com.example.ui.detail.ApplyPatchSheet
 import com.example.ui.detail.RepoDetailScreen
 import com.example.ui.detail.SafConflictPreviewSheet
 import com.example.ui.diff.DiffViewerScreen
@@ -136,6 +142,16 @@ fun PocketGitRoot(container: AppContainer) {
     var cloneSheetPrefill by remember { mutableStateOf<ClonePrefill?>(null) }
     var safRelinkTarget by remember { mutableStateOf<RepositoryEntity?>(null) }
     var conflictPreviewPlan by remember { mutableStateOf<Pair<RepositoryEntity, SyncPlan>?>(null) }
+    var patchTargetRepo by remember { mutableStateOf<RepositoryEntity?>(null) }
+    var patchTargetDirtyCount by remember { mutableStateOf(0) }
+    LaunchedEffect(patchTargetRepo?.repoId) {
+        val target = patchTargetRepo ?: return@LaunchedEffect
+        patchTargetDirtyCount = target.changedFilesCount
+        val liveCount = (container.gitRepository.getWorkingTreeStatus(File(target.localPath)) as? GitResult.Success)?.data?.totalCount
+        if (liveCount != null) {
+            patchTargetDirtyCount = liveCount
+        }
+    }
     var logsDialogRepo by remember { mutableStateOf<RepositoryEntity?>(null) }
     var showUpdateSheet by remember { mutableStateOf(false) }
     var showOnboardingManually by remember { mutableStateOf(false) }
@@ -537,6 +553,7 @@ fun PocketGitRoot(container: AppContainer) {
                                         onBack = { subScreen = null },
                                         onPull = { container.jobCoordinator.startPull(repo) },
                                         onPush = { container.jobCoordinator.startPush(repo) },
+                                        onApplyPatch = { patchTargetRepo = repo },
                                         onScanSafConflicts = { openConflictPreview(repo) },
                                         onOpenCommitDiff = { commit ->
                                             subScreen = SubScreen.DiffViewer(
@@ -647,7 +664,6 @@ fun PocketGitRoot(container: AppContainer) {
                                         branchCounts = branchCountsByRepo,
                                         branchOverviews = branchOverviewsByRepo,
                                         mirrorLinks = allMirrorLinks,
-                                        workspaceRoot = workspaceRoot,
                                         syncingBranchKey = syncingBranchKey,
                                         syncingBranchProgress = syncingBranchProgress,
                                         onSyncBranchMirror = { repo, link -> syncBranchMirror(repo, link) },
@@ -657,7 +673,6 @@ fun PocketGitRoot(container: AppContainer) {
                                                 snackbarHostState.showSnackbar("Unlinked ${link.branchShortName} folder")
                                             }
                                         },
-                                        onPickWorkspaceFolder = { workspaceFolderPicker.launch(null) },
                                         onRepoClick = { subScreen = SubScreen.RepoDetail(it.repoId) },
                                         onOpenBranch = { repo, branchRef ->
                                             subScreen = SubScreen.RepoDetail(
@@ -674,6 +689,7 @@ fun PocketGitRoot(container: AppContainer) {
                                         },
                                         onPull = { container.jobCoordinator.startPull(it) },
                                         onFetch = { container.jobCoordinator.startFetch(it) },
+                                        onApplyPatch = { patchTargetRepo = it },
                                         onOpenSafSync = { openConflictPreview(it) },
                                         onRelinkFolder = { repo ->
                                             safRelinkTarget = repo
@@ -709,6 +725,9 @@ fun PocketGitRoot(container: AppContainer) {
                                         credentials = credentials,
                                         syncLogs = syncLogs,
                                         reposRootDir = container.jobCoordinator.reposRootDir,
+                                        repoCount = repos.size,
+                                        workspaceRoot = workspaceRoot,
+                                        onPickWorkspaceFolder = { workspaceFolderPicker.launch(null) },
                                         vault = container.credentialVault,
                                         apiClient = container.remoteApiClient,
                                         updateManager = container.updateManager,
@@ -782,6 +801,36 @@ fun PocketGitRoot(container: AppContainer) {
         )
     }
 
+    patchTargetRepo?.let { targetRepo ->
+        val latestRepo = repos.firstOrNull { it.repoId == targetRepo.repoId } ?: targetRepo
+        val job = activeJobs[latestRepo.repoId]
+        val isBusy = job is RepoJobState.Running || job is RepoJobState.Cancelling
+        ApplyPatchSheet(
+            repo = latestRepo,
+            defaultAuthorName = preferences.authorName,
+            defaultAuthorEmail = preferences.authorEmail,
+            uncommittedChangesCount = patchTargetDirtyCount,
+            isBusy = isBusy,
+            onDismiss = { patchTargetRepo = null },
+            onSubmit = { patchText, sourceName, commitMessage, authorName, authorEmail, commitAndPush ->
+                container.jobCoordinator.startApplyPatch(
+                    repo = latestRepo,
+                    patchText = patchText,
+                    sourceName = sourceName,
+                    commitMessage = commitMessage,
+                    authorName = authorName,
+                    authorEmail = authorEmail,
+                    commitAndPush = commitAndPush,
+                    onFinished = { success, _ ->
+                        if (success) {
+                            patchTargetRepo = null
+                        }
+                    },
+                )
+            },
+        )
+    }
+
     conflictPreviewPlan?.let { (repo, plan) ->
         SafConflictPreviewSheet(
             plan = plan,
@@ -827,13 +876,19 @@ fun PocketGitRoot(container: AppContainer) {
                 if (logs.isEmpty()) {
                     Text("No recorded sync events yet.", style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    Column {
-                        logs.take(8).forEach { log ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        logs.forEach { log ->
                             Text(
                                 text = "${log.operation} (${log.status}) · ${TimeFormatter.relative(log.timestampEpochMs)}\n${log.message}",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(vertical = 4.dp),
+                                modifier = Modifier.padding(vertical = 2.dp),
                             )
                         }
                     }

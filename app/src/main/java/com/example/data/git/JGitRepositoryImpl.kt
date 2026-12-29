@@ -10,6 +10,8 @@ import com.example.domain.model.ConflictResolution
 import com.example.domain.model.GitError
 import com.example.domain.model.GitProgress
 import com.example.domain.model.GitResult
+import com.example.domain.git.PatchParseResult
+import com.example.domain.model.PatchApplyOutcome
 import com.example.domain.model.PullOutcome
 import com.example.domain.model.PushOutcome
 import com.example.domain.model.RefBadge
@@ -46,8 +48,12 @@ import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
 import org.eclipse.jgit.treewalk.CanonicalTreeParser
 import org.eclipse.jgit.treewalk.EmptyTreeIterator
 import org.eclipse.jgit.treewalk.filter.PathFilter
+import org.eclipse.jgit.api.errors.PatchApplyException
+import org.eclipse.jgit.api.errors.PatchFormatException
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 interface GitAuthProvider {
@@ -1057,6 +1063,229 @@ class JGitRepositoryImpl(
                     )
                 }
             } catch (t: Throwable) {
+                GitResult.Failure(GitErrorMapper.map(t))
+            }
+        }
+    }
+
+    /**
+     * Safely validates, applies, optionally stages and commits a parsed patch file against [repoDir].
+     * Snapshots all targeted files beforehand so partial multi-file failures roll back cleanly without
+     * affecting unrelated working tree edits.
+     */
+    suspend fun applyPatch(
+        repoId: String,
+        repoDir: File,
+        parsedPatch: PatchParseResult,
+        commitMessage: String,
+        authorName: String,
+        authorEmail: String,
+        shouldCommit: Boolean,
+    ): GitResult<PatchApplyOutcome> = withContext(Dispatchers.IO) {
+        if (!parsedPatch.isValid) {
+            return@withContext GitResult.Failure(
+                GitError.Validation(parsedPatch.errorMessage ?: "Invalid patch file."),
+            )
+        }
+        if (shouldCommit) {
+            if (commitMessage.isBlank()) {
+                return@withContext GitResult.Failure(GitError.Validation("Commit message cannot be empty."))
+            }
+            if (authorName.isBlank() || authorEmail.isBlank()) {
+                return@withContext GitResult.Failure(
+                    GitError.Validation("Enter a Git author name and email before committing."),
+                )
+            }
+        }
+
+        val repoRootCanonical = try {
+            repoDir.canonicalFile
+        } catch (t: Throwable) {
+            return@withContext GitResult.Failure(GitErrorMapper.map(t))
+        }
+        val repoRootPath = repoRootCanonical.toPath()
+
+        val candidateRelPaths = linkedSetOf<String>()
+        for (fileSummary in parsedPatch.files) {
+            val safeNew = com.example.domain.git.PatchParser.validateRelativePath(fileSummary.path)
+                ?: return@withContext GitResult.Failure(
+                    GitError.Validation("Unsafe path in patch: ${fileSummary.path}"),
+                )
+            val safeOld = com.example.domain.git.PatchParser.validateRelativePath(fileSummary.oldPath)
+                ?: return@withContext GitResult.Failure(
+                    GitError.Validation("Unsafe path in patch: ${fileSummary.oldPath}"),
+                )
+            candidateRelPaths.add(safeNew)
+            candidateRelPaths.add(safeOld)
+        }
+
+        // Canonical path containment check to prevent symlink or traversal escapes
+        for (rel in candidateRelPaths) {
+            val resolved = try {
+                File(repoRootCanonical, rel).canonicalFile
+            } catch (t: Throwable) {
+                return@withContext GitResult.Failure(GitError.Validation("Invalid path in patch: $rel"))
+            }
+            if (!resolved.toPath().startsWith(repoRootPath) || resolved == repoRootCanonical) {
+                return@withContext GitResult.Failure(GitError.Validation("Unsafe path outside repository: $rel"))
+            }
+        }
+
+        lockManager.lockFor(repoId).withLock {
+            // Snapshot original file states for atomic rollback on failure
+            val fileSnapshots = LinkedHashMap<String, ByteArray?>()
+            val preExistingDirs = linkedSetOf<File>()
+            for (rel in candidateRelPaths) {
+                val target = File(repoRootCanonical, rel)
+                fileSnapshots[rel] = if (target.isFile) {
+                    try {
+                        target.readBytes()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                var parent = target.parentFile
+                while (parent != null && parent != repoRootCanonical && parent.toPath().startsWith(repoRootPath)) {
+                    if (parent.exists()) preExistingDirs.add(parent)
+                    parent = parent.parentFile
+                }
+            }
+
+            fun restoreSnapshots() {
+                for ((rel, originalBytes) in fileSnapshots) {
+                    val target = File(repoRootCanonical, rel)
+                    try {
+                        if (originalBytes != null) {
+                            target.parentFile?.mkdirs()
+                            target.writeBytes(originalBytes)
+                        } else if (target.exists() && target.isFile) {
+                            target.delete()
+                        }
+                    } catch (_: Throwable) {
+                        // Best-effort rollback
+                    }
+                }
+                // Remove empty directories created during failed apply
+                for (rel in candidateRelPaths) {
+                    var parent = File(repoRootCanonical, rel).parentFile
+                    while (parent != null && parent != repoRootCanonical && parent.toPath().startsWith(repoRootPath)) {
+                        if (parent !in preExistingDirs && parent.isDirectory && parent.listFiles().isNullOrEmpty()) {
+                            parent.delete()
+                        }
+                        parent = parent.parentFile
+                    }
+                }
+            }
+
+            try {
+                Git.open(repoDir).use { git ->
+                    val updatedRelPaths = linkedSetOf<String>()
+                    for ((index, chunk) in parsedPatch.patches.withIndex()) {
+                        val patchBytes = chunk.unifiedDiffBody.toByteArray(StandardCharsets.UTF_8)
+                        val applyResult = try {
+                            git.apply()
+                                .setPatch(ByteArrayInputStream(patchBytes))
+                                .call()
+                        } catch (pae: PatchApplyException) {
+                            restoreSnapshots()
+                            val label = if (parsedPatch.patches.size > 1) " (patch ${index + 1}/${parsedPatch.patches.size})" else ""
+                            return@withContext GitResult.Failure(
+                                GitError.Validation(
+                                    "Patch could not be applied cleanly$label: ${pae.message ?: "hunk mismatch"}. " +
+                                        "Make sure the patch matches your current branch (${git.repository.branch}).",
+                                ),
+                            )
+                        } catch (pfe: PatchFormatException) {
+                            restoreSnapshots()
+                            return@withContext GitResult.Failure(
+                                GitError.Validation("Invalid patch format: ${pfe.message ?: "unable to parse diff"}"),
+                            )
+                        }
+                        for (updatedFile in applyResult.updatedFiles) {
+                            val canon = updatedFile.canonicalFile
+                            if (canon.toPath().startsWith(repoRootPath) && canon != repoRootCanonical) {
+                                val rel = canon.relativeTo(repoRootCanonical).path.replace(File.separatorChar, '/')
+                                if (!SecurityUtils.isInsideGitDir(rel)) {
+                                    updatedRelPaths.add(rel)
+                                }
+                            }
+                        }
+                    }
+
+                    val allTouched = (updatedRelPaths + candidateRelPaths)
+                        .filterNot { SecurityUtils.isInsideGitDir(it) }
+                        .distinct()
+
+                    if (!shouldCommit) {
+                        return@withContext GitResult.Success(
+                            PatchApplyOutcome(
+                                filesChanged = if (updatedRelPaths.isNotEmpty()) updatedRelPaths.toList() else allTouched,
+                                commitSha = null,
+                                pushed = false,
+                                pushSummary = null,
+                            ),
+                        )
+                    }
+
+                    val statusBeforeStage = git.status().call()
+                    val toAdd = mutableListOf<String>()
+                    val toRm = mutableListOf<String>()
+                    for (rel in allTouched) {
+                        val existsOnDisk = File(repoRootCanonical, rel).isFile
+                        when {
+                            existsOnDisk && (
+                                rel in statusBeforeStage.untracked ||
+                                    rel in statusBeforeStage.modified ||
+                                    rel in statusBeforeStage.added ||
+                                    rel in statusBeforeStage.changed
+                                ) -> toAdd.add(rel)
+                            !existsOnDisk && (
+                                rel in statusBeforeStage.missing ||
+                                    rel in statusBeforeStage.removed
+                                ) -> toRm.add(rel)
+                        }
+                    }
+                    if (toAdd.isNotEmpty()) {
+                        val add = git.add()
+                        toAdd.forEach { add.addFilepattern(it) }
+                        add.call()
+                    }
+                    if (toRm.isNotEmpty()) {
+                        val rm = git.rm()
+                        toRm.forEach { rm.addFilepattern(it) }
+                        rm.call()
+                    }
+
+                    val statusAfterStage = git.status().call()
+                    val stagedForPatch = (statusAfterStage.added + statusAfterStage.changed + statusAfterStage.removed)
+                        .filter { it in allTouched }
+                        .distinct()
+                    if (stagedForPatch.isEmpty()) {
+                        return@withContext GitResult.Failure(
+                            GitError.Validation("Patch produced no changes to commit (files may already match the patch)."),
+                        )
+                    }
+
+                    val person = PersonIdent(authorName.trim(), authorEmail.trim())
+                    val rev = git.commit()
+                        .setMessage(commitMessage.trim())
+                        .setAuthor(person)
+                        .setCommitter(person)
+                        .call()
+
+                    GitResult.Success(
+                        PatchApplyOutcome(
+                            filesChanged = stagedForPatch,
+                            commitSha = rev.name,
+                            pushed = false,
+                            pushSummary = null,
+                        ),
+                    )
+                }
+            } catch (t: Throwable) {
+                restoreSnapshots()
                 GitResult.Failure(GitErrorMapper.map(t))
             }
         }

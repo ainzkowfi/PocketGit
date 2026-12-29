@@ -11,6 +11,7 @@ import com.example.data.git.JGitRepositoryImpl
 import com.example.data.sync.BranchMirrorLink
 import com.example.data.sync.BranchMirrorStore
 import com.example.data.sync.SafSyncEngineImpl
+import com.example.domain.git.PatchParser
 import com.example.domain.model.ConflictChoice
 import com.example.domain.model.GitError
 import com.example.domain.model.GitResult
@@ -443,6 +444,149 @@ class GitJobCoordinator(
                 is GitResult.Failure -> {
                     handleFailure(repo.repoId, "PUSH", res.error, startMs)
                     withContext(Dispatchers.Main) { onFinished(false) }
+                }
+            }
+            cleanupHandle(repo.repoId)
+        }
+        handles[repo.repoId] = job
+    }
+
+    fun startApplyPatch(
+        repo: RepositoryEntity,
+        patchText: String,
+        sourceName: String?,
+        commitMessage: String,
+        authorName: String,
+        authorEmail: String,
+        commitAndPush: Boolean,
+        onFinished: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (handles.containsKey(repo.repoId)) {
+            onFinished(false, "Another job is already running for ${repo.displayName}.")
+            return
+        }
+        val startMs = System.currentTimeMillis()
+        val job = scope.launch {
+            val repoDir = File(repo.localPath)
+            updateRunning(repo.repoId, repo.displayName, JobOperation.APPLY_PATCH, "Parsing patch file…", sourceName, null)
+            val parsed = PatchParser.parse(patchText, sourceName)
+            if (!parsed.isValid) {
+                val err = GitError.Validation(parsed.errorMessage ?: "Invalid patch file.")
+                handleFailure(repo.repoId, "PATCH_APPLY", err, startMs)
+                withContext(Dispatchers.Main) { onFinished(false, err.message) }
+                cleanupHandle(repo.repoId)
+                return@launch
+            }
+
+            updateRunning(
+                repo.repoId,
+                repo.displayName,
+                JobOperation.APPLY_PATCH,
+                if (commitAndPush) "Applying & committing ${parsed.files.size} file(s)…" else "Applying ${parsed.files.size} file(s)…",
+                null,
+                null,
+            )
+
+            val applyRes = gitRepo.applyPatch(
+                repoId = repo.repoId,
+                repoDir = repoDir,
+                parsedPatch = parsed,
+                commitMessage = commitMessage,
+                authorName = authorName,
+                authorEmail = authorEmail,
+                shouldCommit = commitAndPush,
+            )
+
+            when (applyRes) {
+                is GitResult.Failure -> {
+                    handleFailure(
+                        repo.repoId,
+                        if (commitAndPush) "PATCH_PUSH" else "PATCH_APPLY",
+                        applyRes.error,
+                        startMs,
+                    )
+                    withContext(Dispatchers.Main) { onFinished(false, applyRes.error.message) }
+                }
+                is GitResult.Success -> {
+                    val outcome = applyRes.data
+                    val statusCount = (gitRepo.getWorkingTreeStatus(repoDir) as? GitResult.Success)?.data?.totalCount ?: 0
+
+                    if (!commitAndPush) {
+                        val summary = "Applied patch to ${outcome.filesChanged.size} file(s)"
+                        repositoryDao.update(repo.copy(changedFilesCount = statusCount))
+                        log(repo.repoId, "PATCH_APPLY", "SUCCESS", summary, repo.headCommitSha, repo.headCommitSha, outcome.filesChanged.size, System.currentTimeMillis() - startMs)
+                        setJobState(repo.repoId, RepoJobState.Succeeded(repo.repoId, summary))
+                        _events.tryEmit("${repo.displayName}: $summary")
+                        withContext(Dispatchers.Main) { onFinished(true, summary) }
+                    } else {
+                        val newSha = outcome.commitSha ?: repo.headCommitSha
+                        val updatedRepoAfterCommit = repo.copy(
+                            headCommitSha = newSha,
+                            changedFilesCount = statusCount,
+                        )
+                        val abBeforePush = gitRepo.getAheadBehind(repoDir)
+                        repositoryDao.update(
+                            updatedRepoAfterCommit.copy(
+                                aheadCount = abBeforePush.ahead,
+                                behindCount = abBeforePush.behind,
+                            ),
+                        )
+
+                        updateRunning(repo.repoId, repo.displayName, JobOperation.PUSH, "Pushing patched changes…", newSha.take(7), null)
+                        val pushRes = gitRepo.push(
+                            repoId = repo.repoId,
+                            repoDir = repoDir,
+                            remoteUrl = repo.remoteUrl,
+                            authKeyId = repo.authKeyId,
+                            isActive = { isActive },
+                            onProgress = { p ->
+                                updateRunning(repo.repoId, repo.displayName, JobOperation.PUSH, p.taskTitle, p.detail, p.fraction)
+                            },
+                        )
+
+                        when (pushRes) {
+                            is GitResult.Success -> {
+                                val abAfter = gitRepo.getAheadBehind(repoDir)
+                                var safNote = ""
+                                val workspaceRoot = branchMirrorStore.getWorkspaceRoot()
+                                if (workspaceRoot != null && isActive) {
+                                    updateRunning(repo.repoId, repo.displayName, JobOperation.SAF_SYNC, "Updating working directory…", repo.currentBranch, null)
+                                    val exported = autoExportToWorkspace(
+                                        repo = updatedRepoAfterCommit,
+                                        branchFullName = "refs/heads/${repo.currentBranch}",
+                                        branchShortName = repo.currentBranch,
+                                        exportRef = "refs/heads/${repo.currentBranch}",
+                                        workspaceTreeUri = workspaceRoot.treeUri,
+                                        workspaceSubfolderName = workspaceRoot.rootFolderName,
+                                        forceFull = false,
+                                        isActiveCheck = { isActive },
+                                    )
+                                    if (exported != null && !exported.second) {
+                                        safNote = " · folder updated"
+                                    }
+                                }
+                                repositoryDao.update(
+                                    updatedRepoAfterCommit.copy(
+                                        aheadCount = abAfter.ahead,
+                                        behindCount = abAfter.behind,
+                                        lastSyncedCommitSha = if (workspaceRoot != null) newSha else repo.lastSyncedCommitSha,
+                                    ),
+                                )
+                                val summary = "Applied & pushed ${outcome.filesChanged.size} file(s) (${newSha.take(7)})$safNote"
+                                log(repo.repoId, "PATCH_PUSH", "SUCCESS", summary, repo.headCommitSha, newSha, outcome.filesChanged.size, System.currentTimeMillis() - startMs)
+                                setJobState(repo.repoId, RepoJobState.Succeeded(repo.repoId, summary))
+                                _events.tryEmit("${repo.displayName}: $summary")
+                                withContext(Dispatchers.Main) { onFinished(true, summary) }
+                            }
+                            is GitResult.Failure -> {
+                                val summary = "Committed ${newSha.take(7)} locally, but push failed: ${pushRes.error.message}"
+                                log(repo.repoId, "PATCH_PUSH", "FAILED", summary, repo.headCommitSha, newSha, outcome.filesChanged.size, System.currentTimeMillis() - startMs)
+                                setJobState(repo.repoId, RepoJobState.Failed(repo.repoId, GitError.Unknown(summary)))
+                                _events.tryEmit("${repo.displayName}: $summary")
+                                withContext(Dispatchers.Main) { onFinished(false, summary) }
+                            }
+                        }
+                    }
                 }
             }
             cleanupHandle(repo.repoId)
