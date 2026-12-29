@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.pocketgit.kxmpzq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 7
-    versionName = "1.6"
+    versionCode = 8
+    versionName = "1.7"
 
     buildConfigField("String", "GITHUB_UPDATE_REPO", "\"ainzkowfi/PocketGit\"")
 

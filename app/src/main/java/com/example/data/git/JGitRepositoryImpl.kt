@@ -10,7 +10,9 @@ import com.example.domain.model.ConflictResolution
 import com.example.domain.model.GitError
 import com.example.domain.model.GitProgress
 import com.example.domain.model.GitResult
+import com.example.domain.git.PatchApplyStepResult
 import com.example.domain.git.PatchParseResult
+import com.example.domain.git.UnifiedPatchApplier
 import com.example.domain.model.PatchApplyOutcome
 import com.example.domain.model.PullOutcome
 import com.example.domain.model.PushOutcome
@@ -1182,26 +1184,19 @@ class JGitRepositoryImpl(
             try {
                 Git.open(repoDir).use { git ->
                     val updatedRelPaths = linkedSetOf<String>()
-                    for ((index, chunk) in parsedPatch.patches.withIndex()) {
+                    var jgitFailed = false
+                    for (chunk in parsedPatch.patches) {
                         val patchBytes = chunk.unifiedDiffBody.toByteArray(StandardCharsets.UTF_8)
                         val applyResult = try {
                             git.apply()
                                 .setPatch(ByteArrayInputStream(patchBytes))
                                 .call()
-                        } catch (pae: PatchApplyException) {
-                            restoreSnapshots()
-                            val label = if (parsedPatch.patches.size > 1) " (patch ${index + 1}/${parsedPatch.patches.size})" else ""
-                            return@withContext GitResult.Failure(
-                                GitError.Validation(
-                                    "Patch could not be applied cleanly$label: ${pae.message ?: "hunk mismatch"}. " +
-                                        "Make sure the patch matches your current branch (${git.repository.branch}).",
-                                ),
-                            )
-                        } catch (pfe: PatchFormatException) {
-                            restoreSnapshots()
-                            return@withContext GitResult.Failure(
-                                GitError.Validation("Invalid patch format: ${pfe.message ?: "unable to parse diff"}"),
-                            )
+                        } catch (_: PatchApplyException) {
+                            jgitFailed = true
+                            break
+                        } catch (_: PatchFormatException) {
+                            jgitFailed = true
+                            break
                         }
                         for (updatedFile in applyResult.updatedFiles) {
                             val canon = updatedFile.canonicalFile
@@ -1210,6 +1205,22 @@ class JGitRepositoryImpl(
                                 if (!SecurityUtils.isInsideGitDir(rel)) {
                                     updatedRelPaths.add(rel)
                                 }
+                            }
+                        }
+                    }
+
+                    // Fallback: handle CRLF/LF mismatch, shifted line offsets, stripped blank context lines,
+                    // and trailing-whitespace differences while preserving each file's line endings.
+                    if (jgitFailed) {
+                        restoreSnapshots()
+                        updatedRelPaths.clear()
+                        when (val fallbackRes = UnifiedPatchApplier.apply(repoRootCanonical, parsedPatch.patches)) {
+                            is PatchApplyStepResult.Success -> {
+                                updatedRelPaths.addAll(fallbackRes.updatedRelativePaths.filterNot { SecurityUtils.isInsideGitDir(it) })
+                            }
+                            is PatchApplyStepResult.Failure -> {
+                                restoreSnapshots()
+                                return@withContext GitResult.Failure(GitError.Validation(fallbackRes.message))
                             }
                         }
                     }
